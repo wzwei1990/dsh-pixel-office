@@ -1,0 +1,253 @@
+// Smoke test for the Host half with a stubbed Cordis context.
+// Run: node test/host-smoke.mjs
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { apply } from '../index.js';
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pixel-office-'));
+const stateFile = path.join(tmp, 'state.json');
+const mnemonDir = path.join(tmp, 'mnemon');
+fs.mkdirSync(path.join(mnemonDir, 'runtime'), { recursive: true });
+fs.writeFileSync(path.join(mnemonDir, 'runtime', 'memories.json'), JSON.stringify({
+  version: 1,
+  entries: [
+    { content: 'Researcher 之前调研过像素 UI 的槽位注册方式', updated_at: '2026-12-29T10:00:00Z', target: 'memory' },
+    { content: '无关的旧记忆', updated_at: '2026-12-01T10:00:00Z', target: 'user' },
+  ],
+}), 'utf8');
+
+const tools = new Map();
+const listeners = new Map();
+let route = null;
+const rootAgent = { id: 'root-session' };
+const liveAgents = new Map([[rootAgent.id, rootAgent]]);
+const calls = {
+  startActivation: [],
+  sendMessage: [],
+  interrupt: [],
+  disposed: [],
+};
+
+const subagents = {
+  rootOf(agent) { return agent; },
+  async startActivation(spec) {
+    calls.startActivation.push(spec);
+    return {
+      childId: 'child-session-1',
+      name: spec.name || spec.label,
+      messageId: 'msg-1',
+      result: new Promise(() => {}),
+      dispose: async () => {},
+    };
+  },
+  async sendMessage(sender, targetId, content, options) {
+    calls.sendMessage.push({ sender: sender.id, targetId, content, options });
+    return 'msg-x';
+  },
+  interrupt(targetId, authority) {
+    calls.interrupt.push({ targetId, authority });
+  },
+};
+
+const ctx = {
+  logger: { info() {}, warn() {} },
+  effect(fn) {
+    const dispose = fn();
+    if (typeof dispose === 'function') calls.disposed.push(dispose);
+  },
+  tools: {
+    register(def) {
+      tools.set(def.name, def);
+      return () => tools.delete(def.name);
+    },
+  },
+  on(event, cb) {
+    if (!listeners.has(event)) listeners.set(event, []);
+    listeners.get(event).push(cb);
+    return () => {};
+  },
+  webServer: {
+    register(r) { route = r; return () => { route = null; }; },
+  },
+  get(name) { if (name === 'subagents') return subagents; return undefined; },
+  agents: { get(id) { return liveAgents.get(id); } },
+};
+
+function emit(event, ...args) {
+  for (const cb of listeners.get(event) || []) cb(...args);
+}
+
+function fakeReq({ method = 'GET', url = '/', headers = {}, body } = {}) {
+  const req = new EventEmitter();
+  req.method = method;
+  req.url = url;
+  req.headers = headers;
+  req.destroy = () => {};
+  if (body !== undefined) {
+    setImmediate(() => {
+      req.emit('data', Buffer.from(body, 'utf8'));
+      req.emit('end');
+    });
+  }
+  return req;
+}
+
+function fakeRes() {
+  const res = {
+    status: 0, headers: null, body: '', finished: false,
+    writeHead(status, headers) { res.status = status; res.headers = headers; },
+    end(body) { res.body = body || ''; res.finished = true; },
+  };
+  return res;
+}
+
+async function callRoute({ method = 'GET', url = '/', headers = {}, body } = {}) {
+  const req = fakeReq({ method, url, headers, body });
+  const res = fakeRes();
+  await route.handler(req, res);
+  return { status: res.status, body: res.body };
+}
+
+apply(ctx, { stateFile, mnemonDataDir: mnemonDir });
+
+// 1. tools registered
+for (const name of ['team_spawn_agent', 'team_assign_task', 'team_send_message', 'team_interrupt', 'team_get_status']) {
+  assert.ok(tools.has(name), `tool ${name} registered`);
+}
+
+const exec = { agent: rootAgent, signal: new AbortController().signal };
+
+// 2. spawn
+const spawned = JSON.parse(await tools.get('team_spawn_agent').execute(
+  { role: 'Researcher', prompt: '调研 DSH 槽位注册', name: 'researcher' }, exec,
+));
+assert.equal(spawned.ok, true);
+assert.equal(spawned.agentId, 'child-session-1');
+assert.equal(calls.startActivation.length, 1);
+assert.equal(calls.startActivation[0].provider, 'spawn');
+assert.equal(calls.startActivation[0].delivery, 'parent');
+assert.equal(calls.startActivation[0].parent.id, rootAgent.id);
+assert.match(calls.startActivation[0].prompt[0].text, /Researcher/);
+
+// 3. status machine
+emit('agent/status', { agent: { id: 'child-session-1' }, status: 'running' });
+emit('session/event', { id: 'child-session-1' }, { type: 'tool/call', data: { name: 'web_search' } });
+let status = JSON.parse(await tools.get('team_get_status').execute({}, exec));
+let child = status.agents.find((a) => a.id === 'child-session-1');
+assert.equal(child.status, 'working');
+assert.equal(child.currentTool, 'web_search');
+
+emit('session/event', { id: 'child-session-1' }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已完成第一轮调研' }] } } });
+emit('session/event', { id: 'child-session-1' }, { type: 'tool/result', data: {} });
+emit('agent/paused', { agent: { id: 'child-session-1' }, id: 'pause-1' });
+status = JSON.parse(await tools.get('team_get_status').execute({}, exec));
+child = status.agents.find((a) => a.id === 'child-session-1');
+assert.equal(child.status, 'blocked');
+assert.equal(child.lastSummary, '已完成第一轮调研');
+
+emit('agent/resumed', { agent: { id: 'child-session-1' }, id: 'pause-1' });
+emit('session/event', { id: 'child-session-1' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+status = JSON.parse(await tools.get('team_get_status').execute({}, exec));
+child = status.agents.find((a) => a.id === 'child-session-1');
+assert.equal(child.status, 'idle');
+assert.equal(status.memoryAvailable, true);
+
+// 4. assign task
+const assigned = JSON.parse(await tools.get('team_assign_task').execute({ agentId: 'researcher', task: '整理成 3 条结论' }, exec));
+assert.equal(assigned.ok, true);
+assert.match(assigned.memoryAnchor, /Researcher/);
+assert.equal(calls.sendMessage.length, 1);
+assert.equal(calls.sendMessage[0].targetId, 'child-session-1');
+assert.match(calls.sendMessage[0].content[0].text, /团队任务/);
+
+// 5. send message + interrupt
+await tools.get('team_send_message').execute({ to: 'researcher', content: '补充一下来源' }, exec);
+assert.equal(calls.sendMessage.length, 2);
+await tools.get('team_interrupt').execute({ agentId: 'child-session-1' }, exec);
+assert.equal(calls.interrupt.length, 1);
+assert.equal(calls.interrupt[0].authority.kind, 'ancestor');
+
+// 6. HTTP state + memory summary
+assert.ok(route, 'route registered');
+assert.equal(route.path, '/pixel-office');
+let res = await callRoute({ method: 'GET', url: '/pixel-office/state' });
+assert.equal(res.status, 200);
+let view = JSON.parse(res.body);
+const viewChild = view.agents.find((a) => a.id === 'child-session-1');
+assert.ok(Array.isArray(viewChild.memory) && viewChild.memory.some((m) => /像素 UI/.test(m.content)), 'memory matched by role keyword');
+assert.equal(view.memory.available, true);
+
+// command: missing client header -> 403
+res = await callRoute({ method: 'POST', url: '/pixel-office/command', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'send', to: 'child-session-1', content: 'hi' }) });
+assert.equal(res.status, 403);
+
+// command: origin mismatch -> 403
+res = await callRoute({
+  method: 'POST', url: '/pixel-office/command',
+  headers: { 'content-type': 'application/json', 'x-pixel-office': '1', origin: 'http://evil.example', host: '127.0.0.1:3080' },
+  body: JSON.stringify({ action: 'send', to: 'child-session-1', content: 'hi' }),
+});
+assert.equal(res.status, 403);
+
+// command: send ok
+res = await callRoute({
+  method: 'POST', url: '/pixel-office/command',
+  headers: { 'content-type': 'application/json', 'x-pixel-office': '1', origin: 'http://127.0.0.1:3080', host: '127.0.0.1:3080' },
+  body: JSON.stringify({ action: 'send', to: 'child-session-1', content: '来自浮层的插话' }),
+});
+assert.equal(res.status, 200);
+assert.equal(JSON.parse(res.body).ok, true);
+assert.equal(calls.sendMessage.length, 3);
+
+// command: boss target rejected
+res = await callRoute({
+  method: 'POST', url: '/pixel-office/command',
+  headers: { 'content-type': 'application/json', 'x-pixel-office': '1' },
+  body: JSON.stringify({ action: 'queue', to: 'root-session', content: 'hi boss' }),
+});
+assert.equal(res.status, 409);
+
+// command: interrupt ok
+res = await callRoute({
+  method: 'POST', url: '/pixel-office/command',
+  headers: { 'content-type': 'application/json', 'x-pixel-office': '1' },
+  body: JSON.stringify({ action: 'interrupt', agentId: 'child-session-1' }),
+});
+assert.equal(res.status, 200);
+assert.equal(calls.interrupt.length, 2);
+
+// command: unknown action -> 400
+res = await callRoute({ method: 'POST', url: '/pixel-office/command', headers: { 'x-pixel-office': '1' }, body: JSON.stringify({ action: 'nope' }) });
+assert.equal(res.status, 400);
+
+// 7. subagent/end marks completion + celebrate
+emit('subagent/end', { id: 'child-session-1', stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: '调研完成' }] });
+view = JSON.parse((await callRoute({ method: 'GET', url: '/pixel-office/state' })).body);
+const ended = view.agents.find((a) => a.id === 'child-session-1');
+assert.equal(ended.status, 'idle');
+assert.equal(ended.lastSummary, '调研完成');
+assert.ok(ended.celebrateAt > 0);
+
+// 8. agent/error -> error
+emit('agent/error', { agent: { id: 'child-session-1' }, error: new Error('boom') });
+view = JSON.parse((await callRoute({ method: 'GET', url: '/pixel-office/state' })).body);
+assert.equal(view.agents.find((a) => a.id === 'child-session-1').status, 'error');
+
+// 9. spawn via builtin-style subagent/start event is tracked too
+emit('subagent/start', { id: 'builtin-child', parentSessionId: 'root-session', provider: 'spawn', local: true });
+view = JSON.parse((await callRoute({ method: 'GET', url: '/pixel-office/state' })).body);
+assert.ok(view.agents.some((a) => a.id === 'builtin-child' && a.teamId === 'root-session'));
+
+// wait for debounced save, then confirm state file written
+await new Promise((r) => setTimeout(r, 900));
+assert.ok(fs.existsSync(stateFile), 'state file written');
+const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+assert.ok(saved.agents.some((a) => a.id === 'child-session-1'));
+
+// cleanup
+for (const dispose of calls.disposed) { try { dispose(); } catch {} }
+fs.rmSync(tmp, { recursive: true, force: true });
+console.log('pixel-office host smoke: all assertions passed');

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Pixel office",
+    "description": "Pixel-office overlay: the lead spawns continuable DSH subagents; a Canvas 2D office shows each member's status (working/idle/waiting approval/error), and clicking a member opens a summary card with messaging, session jump and read-only dsh-mnemon memory summaries.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,10 @@
+- insert:
+    - id: pixel-office
+      name: dsh-pixel-office
+      config:
+        provider: spawn
+        # stateFile: leave empty for ~/.dsh/pixel-office/state.json
+        # mnemonDataDir: leave empty to auto-detect the dsh-mnemon data directory
+        #                (MNEMON_DATA_DIR env, then the profile's cordis.patch.yml dataDir)
+        stateFile: ''
+        mnemonDataDir: ''
