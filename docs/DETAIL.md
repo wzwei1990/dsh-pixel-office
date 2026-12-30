@@ -11,7 +11,8 @@
   - 对 Client：`GET /pixel-office/state`、`POST /pixel-office/command`（`webServer` 匿名前缀路由；POST 要求 `x-pixel-office: 1` 且校验 Origin）
   - 持久化：内存 + 小型 JSON 文件（默认 `~/.dsh/pixel-office/state.json`）
 - **Client 侧（`client.js`）**：左侧菜单入口（`sidebar.panellist`，id `pixel-office`，order 35）+ `main` 主面板（key `pixel-office`），和「记忆系统」同款机制；面板左上角「‹ 返回会话」调用 `ctx.layout.selectPanel(null)` 回到对话；React 只画外壳，场景由 Canvas 2D 独占绘制
-  - 主管办公室 + 会议桌 + 10 个工位 + 茶水间；`working / thinking / idle / blocked / error / done` 状态映射
+  - 主管办公室 + 会议桌 + 14 个工位 + 茶水间；`working / thinking / idle / blocked / error / done` 状态映射
+  - 移动逻辑（参考 Munder Difflin）：8px 可行走网格 + 四向 BFS 寻路；`working/thinking/error` 留在本人工位，`blocked` 去等待区，`team_*` 协作工具去会议桌，Boss 始终在主管位；`idle/done` 进入 **Idle 30/30 loop**——闲逛 30s（随机停顿 1–4s、在约 96px 内随机选可行走格、48px/s）→ 走回本人工位休息 30s → 循环；闲逛阶段偶发茶水间 break（最多 2 人同时、8–14s）；新工作任务到达立即打断闲逛并回到目标位。寻路/状态机在 `client.js` 内，测试见 `test/client-movement.mjs`。
   - 点击小人/成员卡：选中后 Command Center 显示摘要（角色、状态、当前工具、当前任务、最近摘要、最近记忆），可打开会话、发消息插话、中断
   - Command Center：活动 / 终端 / 任务（含依赖与 QUEUE）/ 记忆 四页签、审批卡片、统计条；底部 QUEUE 可投递给 Boss 或指定成员
 - **记忆**：`GET /pixel-office/state` 的每个成员带 `memory[]`，只读读取 `dsh-mnemon` 数据目录下的 `runtime/memories.json`，按名称/角色关键词匹配最近条目（无匹配则回退到最近 3 条）。数据目录解析顺序：插件配置 `mnemonDataDir` → 环境变量 `MNEMON_DATA_DIR` → profile 的 `cordis.patch.yml` / `cordis.yml` 中的 `dataDir:`。不修改 mnemon 核心。
@@ -64,7 +65,7 @@ dsh plugin --profile web add github:wzwei1990/dsh-pixel-office
 
 - 一个主会话 = 一个 Boss = 一个团队（`teamId` = Boss 的会话 id）；该会话派出的所有子智能体（`team_spawn_agent` 或内置 subagent）都属于它。
 - 名册语义：只有显式招聘（`team_spawn_agent` / 面板「+ 添加成员」）的成员才进名册并带 `hired: true`；内置 `subagent` / 一次性子任务不进名册（`subagent/start` 只更新已在名册中的成员；旧状态里非 `hired` 子 Agent 在加载时剔除）。成员是 continuable 子会话：每轮结束回到「空闲」，可继续被 `team_assign_task` / `team_send_message` 唤醒复用，不是一次性消耗品；`team_remove_agent` / 面板「移除成员」= 解雇（`state.agents` 移除 + interrupt + `activation.dispose()`，保留 DSH 会话日志）。
-- 组队策略：默认 `teamPreset: auto`——Boss 在新会话/任务类型变化时调 `team_setup(preset | members)` 按任务组队；`team_assign_task` / `team_send_message` 指向不存在的角色时会按需招聘该角色并立即派活；`team_spawn_agent` 同角色/同名复用（`reused: true`）。若配置了 `teamPreset: knowledge|software|content` 或 `defaultMembers: [...]`，则每个团队首次使用时（首次 `team_*` 工具 / 面板 `ensureTeam`）自动招一次固定名册（`boss.autoTeamSeeded` 保证只一次，解雇后不自动补回；显式 `team_spawn_agent(role)` 首次触发时跳过该角色避免重复）。`teamPreset: none` 或 `defaultMembers: []` 关闭配置型自动招人；`team_setup` / 按需招聘仍可用。
+- 组队策略：默认 `teamPreset: auto`——每个团队首次使用时（面板 `ensureTeam` / 首次 `team_*` 工具）自动招一次默认名册（Researcher/Analyst/Writer，`rosterManaged: true`），保证开箱可见；之后 Boss 可调 `team_setup(preset | members)` 换队：会先移除「setup/自动招来（`rosterManaged`）且不在新名册」的成员，再补招缺的角色（`rosterManaged: true`），手工招的成员保留。`team_assign_task` / `team_send_message` 指向不存在的角色时按需招聘该角色（非 managed）并立即派活；`team_spawn_agent` 同角色/同名复用（`reused: true`）。配置 `teamPreset: knowledge|software|content` 或 `defaultMembers` 则固定为首轮名册；`teamPreset: none` / `defaultMembers: []` 不自动招人（`team_setup` 仍可用）。`mnemon-review-owner-v1-*` 等内部后台会话被拒绝建团队；旧状态里的这类空团队在加载时清理；团队下拉只显示有成员团队 + 当前会话团队。
 - 多个会话 → 多个 Boss（都显示为 `Boss`），面板按团队分组：打开时自动跟随当前会话（`uiSession.adapter.current` → 若当前会话是某团队的 Boss 就选该团队）；右上角团队下拉按「工作区目录名 · Boss 会话首条用户消息摘要 · 成员数」区分，手动切换记住到会话变化；场景、成员卡、任务、QUEUE、待审批与命令都只作用于所选团队。
 - `+ 添加成员` 的 `spawn` 命令带 `teamId`，只使用该团队 live 的 Boss root；不在运行中时返回 `team-not-live`，不会借用其他团队。
 - 记忆摘要仍从全局 `dsh-mnemon` 共享存储按成员名/角色匹配。
@@ -86,4 +87,4 @@ dsh plugin --profile web add github:wzwei1990/dsh-pixel-office
 ## 本地自检
 
 `node --check index.js && node --check client.js`，以及 `node test/host-smoke.mjs`（用桩 ctx 驱动 Host：工具注册、派发/中断路径、事件状态机、HTTP 路由与命令校验）。
-另见 `node test/auto-team-smoke.mjs`（`auto` 模式：`ensureTeam` 不招人、`team_setup` 按预设招、同角色复用、按需招聘 Writer/Designer、移除后不重招、自定义 members；固定预设 `knowledge`/`software`；`none` 关闭配置型自动招人但 `team_setup` 仍可；`defaultMembers` 覆盖与 `[]` 关闭；`ensureTeam` 拒绝非 root）。`host-smoke` 传 `defaultMembers: []` 保持确定性。
+另见 `node test/auto-team-smoke.mjs`（`auto` 模式：首次使用自动招默认三人、`team_setup(software)` 换队替换 setup-managed 成员并保留手工成员、同角色复用、按需招聘 Writer/Designer、移除后不重招、自定义 members；固定预设 `knowledge`/`software`；`none` 关闭配置型自动招人但 `team_setup` 仍可；`defaultMembers` 覆盖与 `[]` 关闭；内部 `mnemon-review-owner-v1-*` 会话拒绝且加载时清理）。`host-smoke` 传 `defaultMembers: []` 保持确定性。移动层单测 `node test/client-movement.mjs`：全部工位/等待区/会议位/茶水间可达、路径点始终可行走、30/30 循环时序、工作打断回工位、审批/会议定点、茶水间并发上限与移除清理。

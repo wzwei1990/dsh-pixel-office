@@ -56,8 +56,14 @@ export function apply(ctx, rawConfig = {}) {
     if (Array.isArray(config.defaultMembers)) return config.defaultMembers.filter((m) => m && typeof m === 'object');
     const preset = typeof config.teamPreset === 'string' ? config.teamPreset.trim().toLowerCase() : 'auto';
     if (preset === 'knowledge' || preset === 'software' || preset === 'content') return TEAM_PRESETS[preset];
+    // "auto": bootstrap the default knowledge roster so a new session's office is populated
+    // out of the box; the Boss model may then switch the roster per task via team_setup
+    // (setup-managed members not in the new roster are replaced).
+    if (preset === 'auto') return DEFAULT_TEAM;
     return null;
   }
+  // Internal background sessions (e.g. dsh-mnemon idle-review owners) are not user Bosses.
+  const INTERNAL_SESSION_RE = /^mnemon-(?:review-owner|review|task|run)-v\d+-[0-9a-f-]{36}$/i;
   /** bossId -> in-flight seeding promise */
   const seedingTeams = new Map();
 
@@ -102,11 +108,12 @@ export function apply(ctx, rawConfig = {}) {
         ...a,
         hired: a.hired === true,
         autoTeamSeeded: a.autoTeamSeeded === true,
+        rosterManaged: a.rosterManaged === true,
         status: a.status === 'blocked' || a.status === 'error' || a.status === 'done' ? a.status : 'idle',
         currentTool: null,
         celebrateAt: 0,
         updatedAt: Date.now(),
-      })).filter((a) => a.kind === 'boss' || a.hired === true) : [];
+      })).filter((a) => (a.kind === 'boss' || a.hired === true) && !INTERNAL_SESSION_RE.test(a.id)) : [];
       next.tasks = Array.isArray(parsed.tasks) ? parsed.tasks.slice(-MAX_TASKS) : [];
       next.messages = Array.isArray(parsed.messages) ? parsed.messages.slice(-MAX_MESSAGES) : [];
       next.queue = Array.isArray(parsed.queue) ? parsed.queue.slice(-MAX_MESSAGES) : [];
@@ -171,6 +178,7 @@ export function apply(ctx, rawConfig = {}) {
         workspaceName: '',
         hired: false,
         autoTeamSeeded: false,
+        rosterManaged: false,
         activity: [],
         contextTokens: null,
         contextWindow: null,
@@ -200,6 +208,7 @@ export function apply(ctx, rawConfig = {}) {
       if (fields.hired === true) agent.hired = true;
       if (typeof agent.hired !== 'boolean') agent.hired = false;
       if (typeof agent.autoTeamSeeded !== 'boolean') agent.autoTeamSeeded = false;
+      if (typeof agent.rosterManaged !== 'boolean') agent.rosterManaged = false;
     }
     scheduleSave();
     return agent;
@@ -223,6 +232,7 @@ export function apply(ctx, rawConfig = {}) {
   function ensureBoss(agentOrId) {
     const id = typeof agentOrId === 'string' ? agentOrId : agentOrId?.id;
     if (!id) return undefined;
+    if (INTERNAL_SESSION_RE.test(id)) return undefined;
     let boss = state.agents.find((item) => item.id === id);
     if (boss) {
       if (boss.kind !== 'boss') {
@@ -596,7 +606,7 @@ export function apply(ctx, rawConfig = {}) {
       case 'user/message': {
         const text = truncate(textOf(data?.content));
         if (text) {
-          pushActivity(agent, 'user', text);
+          if (!text.startsWith('<system-reminder')) pushActivity(agent, 'user', text);
           const queued = state.queue.find((entry) => entry.to === agent.id && entry.status === 'queued' && entry.content === text);
           if (queued) {
             queued.status = 'delivered';
@@ -738,7 +748,7 @@ export function apply(ctx, rawConfig = {}) {
   // Claim subagent approval requests first (prepend); everything else falls through to DSH.
   ctx.on('approval/request', (req, next) => approvalHandler(req, next), { prepend: true });
 
-  async function spawnMember({ subagents, parent, role, prompt, name, model, signal }) {
+  async function spawnMember({ subagents, parent, role, prompt, name, model, signal, rosterManaged }) {
     const cleanRole = String(role || '').trim();
     const cleanPrompt = String(prompt || '').trim();
     if (!cleanRole) throw new Error('role is required');
@@ -771,6 +781,7 @@ export function apply(ctx, rawConfig = {}) {
       model: model || null,
     });
     agent.hired = true;
+    if (rosterManaged === true) agent.rosterManaged = true;
     if (!Array.isArray(agent.activity) || agent.activity.length === 0) pushActivity(agent, 'system', `加入团队 · ${cleanRole}`);
     touch(agent, { status: 'working', currentTask: truncate(cleanPrompt, 120), currentTool: null, lastError: null, celebrateAt: 0 });
     recordMessage(root.id, agent.id, cleanPrompt, 'dispatch');
@@ -783,7 +794,7 @@ export function apply(ctx, rawConfig = {}) {
    * team_spawn_agent call provide that role itself without creating a duplicate.
    */
   /** Hire the missing roles of `defs` for this team; existing same-role members are reused. */
-  async function provisionMembers(subagents, rootAgent, defs, skipRole) {
+  async function provisionMembers(subagents, rootAgent, defs, skipRole, opts) {
     const boss = ensureBoss(rootAgent);
     const created = [];
     if (!boss) return created;
@@ -809,6 +820,7 @@ export function apply(ctx, rawConfig = {}) {
           name,
           model: typeof def.model === 'string' && def.model.trim() ? def.model.trim() : undefined,
           signal: AbortSignal.timeout(30000),
+          rosterManaged: !!(opts && opts.rosterManaged),
         });
         created.push(agent.id);
       } catch (error) {
@@ -833,7 +845,7 @@ export function apply(ctx, rawConfig = {}) {
     if (!fixed || !fixed.length) return Promise.resolve([]);
     boss.autoTeamSeeded = true;
     scheduleSave();
-    const run = provisionMembers(subagents, rootAgent, fixed, skipRole).finally(() => seedingTeams.delete(boss.id));
+    const run = provisionMembers(subagents, rootAgent, fixed, skipRole, { rosterManaged: true }).finally(() => seedingTeams.delete(boss.id));
     seedingTeams.set(boss.id, run);
     return run;
   }
@@ -1137,7 +1149,16 @@ export function apply(ctx, rawConfig = {}) {
         label = preset;
       }
       if (seedingTeams.has(boss.id)) { try { await seedingTeams.get(boss.id); } catch {} }
-      const created = await provisionMembers(subagents, root, defs, '');
+      const desiredRoles = new Set(defs.map((d) => String((d && d.role) || '').trim().toLowerCase()).filter(Boolean));
+      // Switching roster via team_setup replaces setup-managed members not in the new roster;
+      // members hired manually (team_spawn_agent / panel add / role-on-demand) are kept.
+      for (const member of [...state.agents]) {
+        if (member.teamId === boss.id && member.kind !== 'boss' && member.rosterManaged === true
+          && !desiredRoles.has(String(member.role || '').toLowerCase())) {
+          removeMember(member, root);
+        }
+      }
+      const created = await provisionMembers(subagents, root, defs, '', { rosterManaged: true });
       boss.autoTeamSeeded = true;
       touch(boss, {});
       const teamMembers = state.agents
@@ -1208,6 +1229,7 @@ export function apply(ctx, rawConfig = {}) {
       if (!subagents) return { status: 503, body: { ok: false, error: 'subagents-unavailable' } };
       const tid = typeof cmd.teamId === 'string' ? cmd.teamId.trim() : '';
       if (!tid) return { status: 400, body: { ok: false, error: 'teamId-required' } };
+      if (INTERNAL_SESSION_RE.test(tid)) return { status: 409, body: { ok: false, error: 'not-a-root' } };
       const live = ctx.get('agents')?.get?.(tid);
       if (!live) return { status: 409, body: { ok: false, error: 'team-not-live' } };
       const header = live?.session?.header;

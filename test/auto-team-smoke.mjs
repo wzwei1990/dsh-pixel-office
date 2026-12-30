@@ -1,6 +1,8 @@
 // Smoke test for team roster provisioning:
-//  - default "auto" mode: the Boss model chooses the roster per task (team_setup / role-on-demand)
-//  - config-fixed presets (knowledge / software / content), explicit defaultMembers, and "none"
+//  - default "auto" mode: bootstraps the default roster once, then the Boss model can switch
+//    the roster per task with team_setup (setup-managed members are replaced, manual hires kept)
+//  - role-on-demand: assigning work to a missing role hires it
+//  - config-fixed presets, explicit defaultMembers, "none", internal-session filtering
 // Run: node test/auto-team-smoke.mjs
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -107,63 +109,70 @@ async function runTool(h, name, args, exec) {
   return JSON.parse(await h.tools.get(name).execute(args, exec));
 }
 
-// ================= Harness 1: default "auto" mode (model chooses the roster) =================
+// ================= Harness 1: default "auto" mode =================
 const h1 = makeHarness();
 const execA = { agent: h1.addRoot('session-a', { cwd: 'E:/proj-a', title: '开始项目' }), signal: new AbortController().signal };
 
-// Opening the panel on a new session creates only the Boss record — no config-fixed members.
+// 1. Opening the panel on a new session bootstraps the default (knowledge) roster once.
 let r = await h1.command({ action: 'ensureTeam', teamId: 'session-a' });
 assert.equal(r.status, 200);
-assert.equal(r.json.created.length, 0);
+assert.equal(r.json.created.length, 3);
+assert.deepEqual(h1.calls.startActivation.map((s) => s.label), ['Researcher', 'Analyst', 'Writer']);
 let view = await h1.getView();
-assert.equal(view.teams.find((t) => t.id === 'session-a').memberCount, 0);
-assert.equal(h1.calls.startActivation.length, 0);
+assert.equal(view.teams.find((t) => t.id === 'session-a').memberCount, 3);
+assert.ok(view.agents.filter((a) => a.teamId === 'session-a' && a.kind !== 'boss').every((a) => a.hired === true && a.rosterManaged === true));
+r = await h1.command({ action: 'ensureTeam', teamId: 'session-a' });
+assert.equal(r.json.created.length, 0);
+assert.equal(h1.calls.startActivation.length, 3);
 
-// The Boss model picks a preset for the task via team_setup.
+// 2. Boss switches to the software preset: setup-managed knowledge trio is replaced.
 let setup = await runTool(h1, 'team_setup', { preset: 'software' }, execA);
 assert.equal(setup.ok, true);
 assert.equal(setup.preset, 'software');
 assert.equal(setup.created.length, 3);
-assert.deepEqual(h1.calls.startActivation.map((s) => s.label), ['Engineer', 'Reviewer', 'Tester']);
 assert.deepEqual(rolesOf(await h1.getView(), 'session-a'), ['Engineer', 'Reviewer', 'Tester']);
-const teamA = (await h1.getView()).teams.find((t) => t.id === 'session-a');
+assert.equal(h1.calls.startActivation.length, 6);
+view = await h1.getView();
+const teamA = view.teams.find((t) => t.id === 'session-a');
 assert.equal(teamA.title, '开始项目');
 assert.equal(teamA.workspace, 'proj-a');
 assert.equal(teamA.memberCount, 3);
 
-// Calling team_setup again with the same preset creates nothing.
+// 3. Calling team_setup again with the same preset creates nothing.
 setup = await runTool(h1, 'team_setup', { preset: 'software' }, execA);
 assert.equal(setup.created.length, 0);
-assert.equal(h1.calls.startActivation.length, 3);
+assert.equal(h1.calls.startActivation.length, 6);
 
-// team_spawn_agent for an existing role reuses the member; a new role is hired once.
+// 4. team_spawn_agent on an existing role reuses the member; a new role is hired manually.
 const engineerId = (await h1.getView()).agents.find((a) => a.teamId === 'session-a' && a.role === 'Engineer').id;
 const reuse = await runTool(h1, 'team_spawn_agent', { role: 'Engineer', prompt: '继续开发' }, execA);
 assert.equal(reuse.reused, true);
 assert.equal(reuse.agentId, engineerId);
-assert.equal(h1.calls.startActivation.length, 3);
+assert.equal(h1.calls.startActivation.length, 6);
 assert.equal(h1.calls.sendMessage.length, 1);
 assert.equal(h1.calls.sendMessage[0].targetId, engineerId);
-
 const researcher = await runTool(h1, 'team_spawn_agent', { role: 'Researcher', prompt: '先调研' }, execA);
 assert.equal(researcher.reused, false);
-assert.equal(h1.calls.startActivation.length, 4);
+assert.equal(h1.calls.startActivation.length, 7);
+// manual hires survive a later roster switch
+setup = await runTool(h1, 'team_setup', { preset: 'software' }, execA);
+assert.equal(setup.created.length, 0);
+assert.ok(rolesOf(await h1.getView(), 'session-a').includes('Researcher'), 'manual hire kept when switching roster');
 
-// Role-on-demand: assigning work to a role that does not exist yet hires that role.
+// 5. Role-on-demand: assigning work to a role that does not exist yet hires that role.
 const assign = await runTool(h1, 'team_assign_task', { agentId: 'Writer', task: '整理结论' }, execA);
 assert.equal(assign.dispatched, true);
 view = await h1.getView();
 assert.ok(view.agents.some((a) => a.teamId === 'session-a' && a.role === 'Writer' && a.hired === true));
 assert.equal(view.teams.find((t) => t.id === 'session-a').memberCount, 5);
 assert.ok(h1.calls.startActivation.some((s) => s.label === 'Writer'));
-
 const sent = await runTool(h1, 'team_send_message', { to: 'Designer', content: '画个界面' }, execA);
 assert.equal(sent.ok, true);
 view = await h1.getView();
 assert.ok(view.agents.some((a) => a.teamId === 'session-a' && a.role === 'Designer' && a.hired === true));
 assert.equal(view.teams.find((t) => t.id === 'session-a').memberCount, 6);
 
-// Removing a member sticks; subsequent status calls do not re-hire it.
+// 6. Removing a member sticks; subsequent status calls do not re-hire it.
 const removed = await runTool(h1, 'team_remove_agent', { agentId: 'Tester' }, execA);
 assert.equal(removed.ok, true);
 const activationsBefore = h1.calls.startActivation.length;
@@ -172,14 +181,22 @@ view = await h1.getView();
 assert.equal(view.teams.find((t) => t.id === 'session-a').memberCount, 5);
 assert.equal(h1.calls.startActivation.length, activationsBefore);
 
-// Custom roster via team_setup.members.
+// 7. Switching to content prunes managed Engineer/Reviewer, keeps manual hires, hires missing Editor.
+setup = await runTool(h1, 'team_setup', { preset: 'content' }, execA);
+assert.equal(setup.created.length, 1);
+assert.deepEqual(rolesOf(await h1.getView(), 'session-a'), ['Designer', 'Editor', 'Researcher', 'Writer']);
+
+// 8. Custom roster via team_setup.members replaces managed Editor, hires Legal, keeps manual hires.
 const setupCustom = await runTool(h1, 'team_setup', { members: [{ role: 'Legal', name: 'legal' }] }, execA);
 assert.equal(setupCustom.created.length, 1);
-assert.ok((await h1.getView()).agents.some((a) => a.teamId === 'session-a' && a.role === 'Legal'));
+assert.deepEqual(rolesOf(await h1.getView(), 'session-a'), ['Designer', 'Legal', 'Researcher', 'Writer']);
 
-// ensureTeam on a non-root (subagent) session is rejected.
+// 9. Non-root / internal background sessions are rejected by ensureTeam.
 h1.addRoot('sub-session', { parentSession: 'session-a', cwd: 'E:/proj-a' });
 r = await h1.command({ action: 'ensureTeam', teamId: 'sub-session' });
+assert.equal(r.status, 409);
+assert.equal(r.json.error, 'not-a-root');
+r = await h1.command({ action: 'ensureTeam', teamId: 'mnemon-review-owner-v1-00000000-0000-4000-8000-000000000000' });
 assert.equal(r.status, 409);
 assert.equal(r.json.error, 'not-a-root');
 await h1.cleanup();
@@ -194,7 +211,6 @@ assert.deepEqual(h2.calls.startActivation.map((s) => s.label), ['Researcher', 'A
 r = await h2.command({ action: 'ensureTeam', teamId: 'session-b' });
 assert.equal(r.json.created.length, 0);
 assert.equal(h2.calls.startActivation.length, 3);
-// same role reused even with a fixed preset
 const reuseB = await runTool(h2, 'team_spawn_agent', { role: 'Researcher', prompt: '再查一下' }, execB);
 assert.equal(reuseB.reused, true);
 await h2.cleanup();
@@ -207,7 +223,7 @@ assert.deepEqual(rolesOf(await h3.getView(), 'session-e'), ['Engineer', 'Reviewe
 assert.deepEqual(h3.calls.startActivation.map((s) => s.label), ['Engineer', 'Reviewer', 'Tester']);
 await h3.cleanup();
 
-// ================= Harness 4: "none" turns off ORM auto-provision but team_setup still works =================
+// ================= Harness 4: "none" turns off config-fixed auto-provision; team_setup still works =================
 const h4 = makeHarness({ teamPreset: 'none' });
 const execF = { agent: h4.addRoot('session-f', { cwd: 'E:/proj-f', title: '无感' }), signal: new AbortController().signal };
 await h4.tools.get('team_get_status').execute({}, execF);

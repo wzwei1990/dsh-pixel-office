@@ -1,6 +1,6 @@
 {
   "name": "dsh-pixel-office",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "license": "MIT",
   "description": "Pixel office overlay for DSH: a host scheduler that spawns continuable subagents plus a Canvas 2D office of pixel people.",
   "type": "module",

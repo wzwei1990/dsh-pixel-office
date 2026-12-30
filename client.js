@@ -108,8 +108,8 @@ window.__ModuleLoader__.load({
     ];
     const STATIONS = [
       { x: 668, y: 96 }, { x: 812, y: 96 },
-      { x: 52, y: 352 }, { x: 212, y: 352 }, { x: 372, y: 352 }, { x: 532, y: 352 },
-      { x: 52, y: 466 }, { x: 212, y: 466 }, { x: 372, y: 466 }, { x: 532, y: 466 },
+      { x: 12, y: 352 }, { x: 124, y: 352 }, { x: 236, y: 352 }, { x: 348, y: 352 }, { x: 460, y: 352 }, { x: 572, y: 352 },
+      { x: 12, y: 466 }, { x: 124, y: 466 }, { x: 236, y: 466 }, { x: 348, y: 466 }, { x: 460, y: 466 }, { x: 572, y: 466 },
     ];
     const TOOL_NAMES = {
       ops_bash: 'Bash', team_spawn_agent: 'Agent', team_assign_task: 'Agent', team_send_message: 'Message',
@@ -608,55 +608,449 @@ window.__ModuleLoader__.load({
       g.fillRect(820, 370, 6, 7);
     }
 
+    // ------------------------------------------------------------------ movement
+    // Ported from Munder Difflin's office simulation (pathfinding.ts +
+    // Character.ts + OfficeFloor.tsx):
+    //   * a tile grid + 4-direction BFS for every walk (no wall clipping);
+    //   * working / thinking / error agents stay at their station, blocked agents
+    //     walk to a waiting spot, meeting tool calls gather at the meeting room;
+    //   * idle (and done) agents run the "Idle 30/30 loop": roam for 30s (pause
+    //     1–4s, pick a random nearby walkable tile, walk at 48px/s), then walk
+    //     back to their own desk and rest for 30s, repeating;
+    //   * occasionally an idle agent takes a coffee/café break (max 2 at once);
+    //   * any real work state interrupts the idle loop immediately and sends the
+    //     agent back to its task target.
+    const TILE = 8; // walls are 8px thick, so a sampling grid must be <= 8px to avoid tunneling
+    const MOVE_SPEED = 48; // px/s (same pixel speed as Munder: 48px/s at 16px tiles)
+    const IDLE_LINGER_MS = 30000;
+    const DESK_REST_MS = 30000;
+    const WANDER_RADIUS_TILES = 12; // ~96px reach (Munder: 6 tiles × 16px)
+    const MAX_CAFE = 2;
+    const BOSS_SEAT = { x: 131, y: 170 };
+    const MEETING_SPOTS = [{ x: 392, y: 232 }, { x: 446, y: 232 }, { x: 500, y: 232 }, { x: 560, y: 232 }];
+    // Waiting spots in the open area by the boss office / meeting room exit.
+    const WAITING_SPOTS = [
+      { x: 676, y: 216 }, { x: 720, y: 236 }, { x: 664, y: 256 }, { x: 744, y: 272 }, { x: 676, y: 294 },
+    ];
+    // Café / break-room spots in the kitchen (open floor below the counter).
+    const CAFE_SPOTS = [{ x: 744, y: 444 }, { x: 792, y: 460 }, { x: 840, y: 444 }];
+    const WALK_RECTS = (() => {
+      const rects = [
+        // outer shell / top wall
+        { x: 0, y: 0, w: W, h: 60 }, { x: 0, y: 594, w: W, h: 6 },
+        { x: 0, y: 0, w: 16, h: H }, { x: W - 16, y: 0, w: 16, h: H },
+        // boss office walls (door gap y 198..246 on the right)
+        { x: 252, y: 52, w: 10, h: 146 }, { x: 252, y: 246, w: 10, h: 56 }, { x: 6, y: 294, w: 256, h: 8 },
+        // meeting room walls (left gap y 150..200, bottom gap x 430..486)
+        { x: 292, y: 52, w: 8, h: 98 }, { x: 292, y: 200, w: 8, h: 50 },
+        { x: 292, y: 244, w: 138, h: 8 }, { x: 486, y: 244, w: 166, h: 8 },
+        { x: 644, y: 52, w: 8, h: 200 },
+        // kitchen walls (door gap y 430..486 on the left)
+        { x: 696, y: 330, w: 258, h: 8 }, { x: 696, y: 330, w: 8, h: 100 }, { x: 696, y: 486, w: 8, h: 108 },
+        // kitchen furniture: counter + coffee machine, fridge, shelf, water cooler
+        { x: 732, y: 342, w: 132, h: 68 }, { x: 892, y: 348, w: 54, h: 104 },
+        { x: 880, y: 458, w: 62, h: 50 }, { x: 708, y: 504, w: 30, h: 56 },
+        // meeting table + chairs
+        { x: 360, y: 104, w: 220, h: 80 },
+        { x: 384, y: 82, w: 16, h: 14 }, { x: 446, y: 82, w: 16, h: 14 }, { x: 508, y: 82, w: 16, h: 14 },
+        { x: 384, y: 196, w: 16, h: 14 }, { x: 446, y: 196, w: 16, h: 14 }, { x: 508, y: 196, w: 16, h: 14 },
+        { x: 338, y: 136, w: 16, h: 14 }, { x: 592, y: 136, w: 16, h: 14 },
+        // plants
+        { x: 634, y: 276, w: 28, h: 38 }, { x: 226, y: 228, w: 24, h: 36 },
+        { x: 268, y: 552, w: 24, h: 36 }, { x: 648, y: 552, w: 24, h: 36 },
+      ];
+      STATIONS.forEach((st) => rects.push({ x: st.x - 3, y: st.y - 32, w: 110, h: 78 }));
+      return rects;
+    })();
+    const WALK_COLS = Math.floor(W / TILE);
+    const WALK_ROWS = Math.floor(H / TILE);
+    const meetingTools = /^(team_send_message|team_interrupt|team_assign_task)$/;
+
+    function isWalkable(x, y) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+      if (x < TILE / 2 || x > W - TILE / 2 || y < TILE / 2 || y > H - TILE / 2) return false;
+      for (const r of WALK_RECTS) {
+        if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return false;
+      }
+      return true;
+    }
+
+    function tileKey(tx, ty) { return ty * WALK_COLS + tx; }
+
+    function tileCenter(tx, ty) {
+      return { x: tx * TILE + TILE / 2, y: ty * TILE + TILE / 2 };
+    }
+
+    function nearestWalkableTile(tx, ty) {
+      if (tx < 0 || ty < 0 || tx >= WALK_COLS || ty >= WALK_ROWS) return null;
+      const center = tileCenter(tx, ty);
+      if (isWalkable(center.x, center.y)) return { tx, ty };
+      for (let radius = 1; radius <= 4; radius += 1) {
+        for (let dy = -radius; dy <= radius; dy += 1) {
+          for (let dx = -radius; dx <= radius; dx += 1) {
+            const nx = tx + dx;
+            const ny = ty + dy;
+            if (nx < 0 || ny < 0 || nx >= WALK_COLS || ny >= WALK_ROWS) continue;
+            const c = tileCenter(nx, ny);
+            if (isWalkable(c.x, c.y)) return { tx: nx, ty: ny };
+          }
+        }
+      }
+      return null;
+    }
+
+    // 4-direction BFS on the walkability grid, returning tile centers plus the
+    // exact final pixel target (same contract as Munder's findPath).
+    function findPath(from, to) {
+      if (!from || !to || !isWalkable(to.x, to.y)) return null;
+      const start = nearestWalkableTile(Math.floor(from.x / TILE), Math.floor(from.y / TILE));
+      const goal = nearestWalkableTile(Math.floor(to.x / TILE), Math.floor(to.y / TILE));
+      if (!start || !goal) return null;
+      if (start.tx === goal.tx && start.ty === goal.ty) {
+        const d = Math.hypot(to.x - from.x, to.y - from.y);
+        return d > 0.5 ? [{ x: to.x, y: to.y }] : [];
+      }
+      const startKey = tileKey(start.tx, start.ty);
+      const goalKey = tileKey(goal.tx, goal.ty);
+      const parents = new Int32Array(WALK_COLS * WALK_ROWS).fill(-1);
+      const seen = new Uint8Array(WALK_COLS * WALK_ROWS);
+      const queue = [startKey];
+      seen[startKey] = 1;
+      let head = 0;
+      const dirs = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+      let found = false;
+      while (head < queue.length) {
+        const current = queue[head++];
+        const cx = current % WALK_COLS;
+        const cy = Math.floor(current / WALK_COLS);
+        for (const [dx, dy] of dirs) {
+          const nx = cx + dx;
+          const ny = cy + dy;
+          if (nx < 0 || ny < 0 || nx >= WALK_COLS || ny >= WALK_ROWS) continue;
+          const nk = tileKey(nx, ny);
+          if (seen[nk]) continue;
+          const center = tileCenter(nx, ny);
+          if (!isWalkable(center.x, center.y)) continue;
+          seen[nk] = 1;
+          parents[nk] = current;
+          if (nk === goalKey) { found = true; break; }
+          queue.push(nk);
+        }
+        if (found) break;
+      }
+      if (!seen[goalKey]) return null;
+      const tiles = [];
+      let cur = goalKey;
+      while (cur !== startKey) {
+        tiles.push(cur);
+        cur = parents[cur];
+        if (cur < 0) return null;
+      }
+      tiles.reverse();
+      const path = tiles.map((key) => tileCenter(key % WALK_COLS, Math.floor(key / WALK_COLS)));
+      path[path.length - 1] = { x: to.x, y: to.y };
+      return path;
+    }
+
+    function seatTarget(i) {
+      const st = STATIONS[(Number.isFinite(i) ? i : 0) % STATIONS.length];
+      return { x: st.x + 52, y: st.y + 74 };
+    }
+
+    function isMeetingAgent(agent) {
+      return !!(agent && agent.status === 'working' && agent.currentTool && meetingTools.test(agent.currentTool));
+    }
+
+    function fixedTargetFor(agent, subIndex, blockedIndex) {
+      if (agent.kind === 'boss') return { x: BOSS_SEAT.x, y: BOSS_SEAT.y };
+      if ((agent.status || 'idle') === 'blocked') {
+        const s = WAITING_SPOTS[blockedIndex % WAITING_SPOTS.length];
+        return { x: s.x, y: s.y };
+      }
+      if (isMeetingAgent(agent)) {
+        const s = MEETING_SPOTS[Math.max(0, subIndex) % MEETING_SPOTS.length];
+        return { x: s.x, y: s.y };
+      }
+      return seatTarget(subIndex);
+    }
+
     function computeTargets(agents) {
       const targets = new Map();
-      const bosses = agents.filter((a) => a.kind === 'boss');
       const subs = agents.filter((a) => a.kind !== 'boss');
-      const meetingTools = /^(team_send_message|team_interrupt|team_assign_task)$/;
-      const meetingSpots = [{ x: 392, y: 232 }, { x: 446, y: 232 }, { x: 500, y: 232 }, { x: 560, y: 232 }];
-      bosses.forEach((b) => targets.set(b.id, { x: 131, y: 170 }));
-      let idleIdx = 0;
-      let blockedIdx = 0;
-      subs.forEach((a, i) => {
-        const st = STATIONS[i % STATIONS.length];
-        let target;
-        const status = a.status || 'idle';
-        if (status === 'blocked') {
-          target = { x: 60 + (blockedIdx % 5) * 46, y: 328 + Math.floor(blockedIdx / 5) * 18 };
-          blockedIdx += 1;
-        } else if (status === 'working' && a.currentTool && meetingTools.test(a.currentTool)) {
-          target = meetingSpots[i % meetingSpots.length];
-        } else if (status === 'idle') {
-          target = { x: 738 + (idleIdx % 3) * 34, y: 470 + Math.floor(idleIdx / 3) * 30 };
-          idleIdx += 1;
-        } else {
-          target = { x: st.x + 52, y: st.y + 74 };
-        }
-        targets.set(a.id, target);
+      const indexById = new Map(subs.map((a, i) => [a.id, i]));
+      const blockedById = new Map();
+      let blockedCount = 0;
+      agents.forEach((a) => {
+        if (a.kind !== 'boss' && (a.status || 'idle') === 'blocked') blockedById.set(a.id, blockedCount++);
+      });
+      agents.forEach((a) => {
+        const i = a.kind === 'boss' ? 0 : (indexById.get(a.id) ?? 0);
+        targets.set(a.id, fixedTargetFor(a, i, blockedById.get(a.id) ?? 0));
       });
       return targets;
+    }
+
+    function waitDelay(rng, initial) {
+      return initial ? 500 + Math.floor(rng() * 2000) : 1000 + Math.floor(rng() * 3000);
+    }
+
+    function chooseWanderTarget(pos, rng) {
+      const curTx = Math.max(0, Math.min(WALK_COLS - 1, Math.floor(pos.x / TILE)));
+      const curTy = Math.max(0, Math.min(WALK_ROWS - 1, Math.floor(pos.y / TILE)));
+      for (let attempt = 0; attempt < 14; attempt += 1) {
+        const dx = Math.floor(rng() * (WANDER_RADIUS_TILES * 2 + 1)) - WANDER_RADIUS_TILES;
+        const dy = Math.floor(rng() * (WANDER_RADIUS_TILES * 2 + 1)) - WANDER_RADIUS_TILES;
+        const tx = curTx + dx;
+        const ty = curTy + dy;
+        if ((dx === 0 && dy === 0) || tx < 0 || ty < 0 || tx >= WALK_COLS || ty >= WALK_ROWS) continue;
+        const target = tileCenter(tx, ty);
+        if (!isWalkable(target.x, target.y)) continue;
+        const path = findPath(pos, target);
+        if (path && path.length) return { target, path };
+      }
+      return null;
+    }
+
+    function pickCafeSpot(selfId, sims, rng) {
+      const used = new Set();
+      let active = 0;
+      for (const [id, sim] of sims) {
+        if (id === selfId || !sim || sim.cafeSpot == null) continue;
+        active += 1;
+        used.add(sim.cafeSpot);
+      }
+      if (active >= MAX_CAFE) return -1;
+      const available = [];
+      for (let i = 0; i < CAFE_SPOTS.length; i += 1) {
+        if (!used.has(i) && isWalkable(CAFE_SPOTS[i].x, CAFE_SPOTS[i].y)) available.push(i);
+      }
+      if (!available.length) return -1;
+      return available[Math.floor(rng() * available.length) % available.length];
+    }
+
+    // Consume the whole frame's movement budget across waypoints (no per-frame
+    // speed loss on turns, matching Munder's advanceAlongPath).
+    function followPath(pos, sim, dtMs) {
+      if (!sim.path.length || sim.pathIndex >= sim.path.length) return { moved: false, arrived: false };
+      let budget = (MOVE_SPEED * Math.max(0, dtMs)) / 1000;
+      let moved = false;
+      while (budget > 0 && sim.pathIndex < sim.path.length) {
+        const waypoint = sim.path[sim.pathIndex];
+        const dx = waypoint.x - pos.x;
+        const dy = waypoint.y - pos.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist <= budget || dist < 0.001) {
+          pos.x = waypoint.x;
+          pos.y = waypoint.y;
+          budget -= dist;
+          sim.pathIndex += 1;
+          moved = true;
+        } else {
+          pos.x += (dx / dist) * budget;
+          pos.y += (dy / dist) * budget;
+          budget = 0;
+          moved = true;
+        }
+      }
+      if (sim.pathIndex >= sim.path.length) {
+        sim.path = [];
+        sim.pathIndex = 0;
+        return { moved, arrived: true };
+      }
+      return { moved, arrived: false };
     }
 
     function advancePositions(agents, anim) {
       const targets = computeTargets(agents);
       const moving = new Set();
-      for (const [id, target] of targets) {
-        let cur = anim.pos.get(id);
-        if (!cur) { cur = { x: target.x, y: target.y }; anim.pos.set(id, cur); }
-        const dx = target.x - cur.x;
-        const dy = target.y - cur.y;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-        if (dist > 1) {
-          const step = Math.min(dist, (anim.dt * 0.11));
-          cur.x += (dx / dist) * step;
-          cur.y += (dy / dist) * step;
-          moving.add(id);
-        } else {
-          cur.x = target.x;
-          cur.y = target.y;
+      if (!anim.ai) anim.ai = new Map();
+      const sims = anim.ai;
+      const rng = typeof anim.rng === 'function' ? anim.rng : Math.random;
+      const dtMs = Math.max(0, Number(anim.dt) || 0);
+      const subs = agents.filter((a) => a.kind !== 'boss');
+      const subIndex = new Map(subs.map((a, i) => [a.id, i]));
+      const present = new Set(agents.map((a) => a.id));
+
+      for (const agent of agents) {
+        const id = agent.id;
+        const isBoss = agent.kind === 'boss';
+        const target = targets.get(id) || BOSS_SEAT;
+        let pos = anim.pos.get(id);
+        if (!pos) {
+          pos = { x: target.x, y: target.y };
+          anim.pos.set(id, pos);
+        }
+        let sim = sims.get(id);
+        if (!sim) {
+          sim = {
+            idleActive: false, phase: null, lingerMs: 0, waitMs: 0, phaseTimer: 0,
+            cafeDuration: 0, cafeSpot: null, cafeWant: false, cafeTaken: false,
+            anchorKey: '', path: [], pathIndex: 0,
+          };
+          sims.set(id, sim);
+        }
+
+        const goFixed = () => {
+          sim.idleActive = false;
+          sim.phase = null;
+          sim.lingerMs = 0;
+          sim.cafeSpot = null;
+          sim.cafeWant = false;
+          sim.cafeTaken = false;
+          const key = target.x + ',' + target.y;
+          if (sim.anchorKey !== key) {
+            sim.anchorKey = key;
+            sim.path = findPath(pos, target) || [];
+            sim.pathIndex = 0;
+          }
+          const res = followPath(pos, sim, dtMs);
+          if (res.moved) moving.add(id);
+        };
+
+        if (isBoss) {
+          goFixed();
+          continue;
+        }
+
+        const status = agent.status || 'idle';
+        const idleLike = status === 'idle' || status === 'done';
+        if (!idleLike) {
+          goFixed();
+          continue;
+        }
+
+        // Entering the idle loop (between tasks): start with the "linger" phase.
+        if (!sim.idleActive) {
+          sim.idleActive = true;
+          sim.anchorKey = '';
+          sim.phase = 'linger';
+          sim.lingerMs = 0;
+          sim.phaseTimer = 0;
+          sim.waitMs = waitDelay(rng, true);
+          sim.cafeSpot = null;
+          sim.cafeWant = rng() < 0.35;
+          sim.cafeTaken = false;
+          sim.path = [];
+          sim.pathIndex = 0;
+        }
+
+        const seat = seatTarget(subIndex.get(id) ?? 0);
+        switch (sim.phase) {
+          case 'linger': {
+            sim.lingerMs += dtMs;
+            if (sim.lingerMs >= IDLE_LINGER_MS) {
+              // 30s of wandering is over: walk home and rest at the desk.
+              sim.phase = 'toDesk';
+              sim.path = findPath(pos, seat) || [];
+              sim.pathIndex = 0;
+              const res = followPath(pos, sim, dtMs);
+              if (res.moved) moving.add(id);
+              if (res.arrived || !sim.path.length) {
+                sim.phase = 'resting';
+                sim.phaseTimer = 0;
+              }
+              break;
+            }
+            if (sim.path.length) {
+              const res = followPath(pos, sim, dtMs);
+              if (res.moved) moving.add(id);
+              if (res.arrived) sim.waitMs = waitDelay(rng, false);
+              break;
+            }
+            sim.waitMs -= dtMs;
+            if (sim.waitMs > 0) break;
+            if (sim.cafeWant && !sim.cafeTaken) {
+              sim.cafeTaken = true;
+              const spotIndex = pickCafeSpot(id, sims, rng);
+              if (spotIndex >= 0) {
+                const path = findPath(pos, CAFE_SPOTS[spotIndex]);
+                if (path) {
+                  sim.cafeSpot = spotIndex;
+                  sim.phase = 'toCafe';
+                  sim.path = path;
+                  sim.pathIndex = 0;
+                  break;
+                }
+              }
+              sim.waitMs = waitDelay(rng, false);
+              break;
+            }
+            {
+              const pick = chooseWanderTarget(pos, rng);
+              if (pick) {
+                sim.path = pick.path;
+                sim.pathIndex = 0;
+              } else {
+                sim.waitMs = waitDelay(rng, false);
+              }
+            }
+            break;
+          }
+          case 'toCafe': {
+            if (!sim.path.length) {
+              sim.phase = 'cafe';
+              sim.phaseTimer = 0;
+              sim.cafeDuration = 8000 + rng() * 6000;
+              break;
+            }
+            const res = followPath(pos, sim, dtMs);
+            if (res.moved) moving.add(id);
+            if (res.arrived) {
+              sim.phase = 'cafe';
+              sim.phaseTimer = 0;
+              sim.cafeDuration = 8000 + rng() * 6000;
+            }
+            break;
+          }
+          case 'cafe': {
+            sim.phaseTimer += dtMs;
+            if (sim.phaseTimer >= sim.cafeDuration) {
+              sim.cafeSpot = null;
+              sim.phase = 'linger';
+              sim.path = [];
+              sim.pathIndex = 0;
+              sim.waitMs = waitDelay(rng, false);
+            }
+            break;
+          }
+          case 'toDesk': {
+            if (!sim.path.length) {
+              sim.phase = 'resting';
+              sim.phaseTimer = 0;
+              break;
+            }
+            const res = followPath(pos, sim, dtMs);
+            if (res.moved) moving.add(id);
+            if (res.arrived) {
+              sim.phase = 'resting';
+              sim.phaseTimer = 0;
+            }
+            break;
+          }
+          case 'resting': {
+            sim.phaseTimer += dtMs;
+            if (sim.phaseTimer >= DESK_REST_MS) {
+              sim.phase = 'linger';
+              sim.lingerMs = 0;
+              sim.waitMs = waitDelay(rng, false);
+              sim.cafeWant = rng() < 0.35;
+              sim.cafeTaken = false;
+              sim.path = [];
+              sim.pathIndex = 0;
+            }
+            break;
+          }
+          default: {
+            sim.phase = 'linger';
+            sim.lingerMs = 0;
+            sim.waitMs = waitDelay(rng, true);
+            break;
+          }
         }
       }
-      for (const id of [...anim.pos.keys()]) if (!targets.has(id)) anim.pos.delete(id);
+
+      for (const id of [...anim.pos.keys()]) if (!present.has(id)) anim.pos.delete(id);
+      for (const id of [...sims.keys()]) if (!present.has(id)) sims.delete(id);
       return { targets, moving };
     }
 
@@ -860,7 +1254,9 @@ window.__ModuleLoader__.load({
       }, [currentSessionId, view]);
 
       const allAgents = (view && Array.isArray(view.agents)) ? view.agents : [];
-      const teams = (view && Array.isArray(view.teams)) ? view.teams : [];
+      const rawTeams = (view && Array.isArray(view.teams)) ? view.teams : [];
+      // Only show teams with members, or the current session's own team (even if still empty).
+      const teams = rawTeams.filter((tm) => (tm.memberCount || 0) > 0 || tm.id === currentSessionId);
       const effectiveTeamId = (teamId && teams.some((tm) => tm.id === teamId)) ? teamId : (teams.length ? teams[0].id : null);
       const agents = effectiveTeamId ? allAgents.filter((a) => a.teamId === effectiveTeamId) : (teams.length ? [] : allAgents);
       const currentTeam = teams.find((tm) => tm.id === effectiveTeamId) || null;
@@ -1482,7 +1878,16 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const __test = {
+      movement: {
+        TILE, MOVE_SPEED, IDLE_LINGER_MS, DESK_REST_MS, WANDER_RADIUS_TILES, MAX_CAFE,
+        STATIONS, CAFE_SPOTS, MEETING_SPOTS, WAITING_SPOTS, BOSS_SEAT, WALK_RECTS,
+        isWalkable, findPath, advancePositions,
+      },
+    };
+
     return {
+      __test,
       inject: ['slots', 'locale', 'uiWorkspace', 'layout', 'uiSession'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register('pixel-office', { zh: ZH, en: EN }));
