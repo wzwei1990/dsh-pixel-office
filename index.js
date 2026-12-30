@@ -267,6 +267,7 @@ export function apply(ctx, rawConfig = {}) {
         toolCalls: 0,
         lastAssistantFull: '',
         activeTaskId: null,
+        quietSettlements: 0,
         createdAt: now(),
         updatedAt: now(),
       };
@@ -287,6 +288,7 @@ export function apply(ctx, rawConfig = {}) {
       if (typeof agent.toolCalls !== 'number') agent.toolCalls = 0;
       if (typeof agent.lastAssistantFull !== 'string') agent.lastAssistantFull = '';
       if (typeof agent.activeTaskId !== 'string') agent.activeTaskId = null;
+      if (typeof agent.quietSettlements !== 'number' || !Number.isFinite(agent.quietSettlements)) agent.quietSettlements = 0;
       if (typeof agent.teamTitle !== 'string') agent.teamTitle = '';
       if (typeof agent.workspaceName !== 'string') agent.workspaceName = '';
       if (fields.hired === true) agent.hired = true;
@@ -1138,9 +1140,51 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   // Claim subagent approval requests first (prepend); everything else falls through to DSH.
+  // DSH delivers a "Background subagent ... finished" user message to the
+  // parent when a backend child finishes. Auto-provisioned members run one
+  // initial empty "stand by" turn; suppress only that settlement notice so it
+  // does not wake the Boss with a pointless "收到，已待命" reply. Real task
+  // completions keep the normal native notification path.
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next();
+    try {
+      if (!decision || decision.kind !== 'enter' || !Array.isArray(decision.messages) || decision.messages.length === 0) return decision;
+      let droppedQuiet = false;
+      const kept = [];
+      for (const message of decision.messages) {
+        const source = message && typeof message === 'object' ? message.source : null;
+        if (source && source.kind === 'subagent-settled' && typeof source.senderSessionId === 'string') {
+          const child = state.agents.find((a) => a.id === source.senderSessionId);
+          if (child && Number(child.quietSettlements || 0) > 0) {
+            child.quietSettlements = Math.max(0, Number(child.quietSettlements || 0) - 1);
+            droppedQuiet = true;
+            scheduleSave();
+            continue;
+          }
+        }
+        kept.push(message);
+      }
+      if (!droppedQuiet) return decision;
+      if (kept.length === 0) {
+        const session = payload?.agent?.session;
+        let ownEvents = [];
+        try {
+          ownEvents = typeof session?.ownEvents === 'function' ? session.ownEvents()
+            : (typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : []);
+        } catch {}
+        const hasStep = Array.isArray(ownEvents) && ownEvents.some((ev) => ev && ev.type === 'step/start' && ev.data?.turn === payload?.turn);
+        if (!hasStep) return { kind: 'reject' };
+      }
+      return { ...decision, messages: kept };
+    } catch (error) {
+      ctx.logger?.warn?.('pixel-office: quiet settlement filter degraded', error);
+      return decision;
+    }
+  });
+
   ctx.on('approval/request', (req, next) => approvalHandler(req, next), { prepend: true });
 
-  async function spawnMember({ subagents, parent, role, prompt, name, model, nickname, signal, rosterManaged }) {
+  async function spawnMember({ subagents, parent, role, prompt, name, model, nickname, signal, rosterManaged, quietInitial }) {
     const cleanRole = String(role || '').trim();
     const cleanPrompt = String(prompt || '').trim();
     if (!cleanRole) throw new Error('role is required');
@@ -1175,6 +1219,7 @@ export function apply(ctx, rawConfig = {}) {
     });
     agent.hired = true;
     if (rosterManaged === true) agent.rosterManaged = true;
+    if (quietInitial === true) agent.quietSettlements = 1;
     if (!Array.isArray(agent.activity) || agent.activity.length === 0) pushActivity(agent, 'system', `加入团队 · ${cleanRole}`);
     touch(agent, { status: 'working', currentTask: truncate(cleanPrompt, 120), currentTool: null, lastError: null, celebrateAt: 0 });
     recordMessage(root.id, agent.id, cleanPrompt, 'dispatch');
@@ -1219,6 +1264,7 @@ export function apply(ctx, rawConfig = {}) {
           model: typeof def.model === 'string' && def.model.trim() ? def.model.trim() : undefined,
           signal: AbortSignal.timeout(30000),
           rosterManaged: !!(opts && opts.rosterManaged),
+          quietInitial: true,
         });
         created.push(agent.id);
       } catch (error) {
@@ -1891,12 +1937,14 @@ export function apply(ctx, rawConfig = {}) {
       }
       try {
         await ensureDefaultTeam(subagents, root, role);
+        const quietInitial = !(typeof cmd.prompt === 'string' && cmd.prompt.trim());
         const lowerRole = role.toLowerCase();
         const existing = state.agents.find((a) => a.teamId === root.id && a.kind !== 'boss'
           && (String(a.role || '').toLowerCase() === lowerRole
             || (typeof cmd.name === 'string' && cmd.name.trim() && String(a.name || '').toLowerCase() === cmd.name.trim().toLowerCase())));
         if (existing) {
           if (typeof cmd.nickname === 'string' && cmd.nickname.trim()) ensureNickname(existing, cmd.nickname.trim().slice(0, 24));
+          if (quietInitial) existing.quietSettlements = Math.max(1, Number(existing.quietSettlements) || 0);
           await subagents.sendMessage(root, existing.id, [{ type: 'text', text: promptText }], { signal: AbortSignal.timeout(15000) });
           touch(existing, { status: 'working', currentTool: null, lastError: null, celebrateAt: 0 });
           recordMessage(root.id, existing.id, promptText, 'dispatch');
@@ -1904,7 +1952,7 @@ export function apply(ctx, rawConfig = {}) {
         }
         const name = typeof cmd.name === 'string' && cmd.name.trim() ? cmd.name.trim() : undefined;
         const nickname = typeof cmd.nickname === 'string' && cmd.nickname.trim() ? cmd.nickname.trim().slice(0, 24) : undefined;
-        const { agent } = await spawnMember({ subagents, parent: root, role, prompt: promptText, name, nickname, signal: AbortSignal.timeout(30000) });
+        const { agent } = await spawnMember({ subagents, parent: root, role, prompt: promptText, name, nickname, signal: AbortSignal.timeout(30000), quietInitial });
         return { status: 200, body: { ok: true, reused: false, agentId: agent.id, name: agent.name, nickname: agent.nickname, role: agent.role } };
       } catch (error) {
         return { status: 502, body: { ok: false, error: errorText(error) } };

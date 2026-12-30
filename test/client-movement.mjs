@@ -63,6 +63,8 @@ assert.deepEqual(mv.STATIONS.length, 14);
 for (const [i, st] of mv.STATIONS.entries()) {
   const seat = { x: st.x + 52, y: st.y + 74 };
   assert.ok(mv.isWalkable(seat.x, seat.y), `seat ${i} walkable`);
+  assert.equal(mv.isWalkable(st.x + 52, st.y + 50), false, `desk ${i} body clearance blocks the previous overlap spot`);
+  assert.equal(mv.isWalkable(st.x + 52, st.y + 20), false, `desk ${i} top is solid`);
   for (const dest of [mv.CAFE_SPOTS[0], mv.MEETING_SPOTS[0], mv.WAITING_SPOTS[0]]) {
     const route = mv.findPath(seat, dest);
     assert.ok(route && route.length > 0, `seat ${i} connected to ${dest.x},${dest.y}`);
@@ -72,7 +74,9 @@ for (const [i, st] of mv.STATIONS.entries()) {
 for (const spot of [...mv.CAFE_SPOTS, ...mv.MEETING_SPOTS, ...mv.WAITING_SPOTS]) {
   assert.ok(mv.isWalkable(spot.x, spot.y), `spot walkable: ${spot.x},${spot.y}`);
 }
-assert.ok(mv.BOSS_SEAT && mv.isWalkable(mv.BOSS_SEAT.x, mv.BOSS_SEAT.y), 'boss seat valid');
+assert.ok(mv.BOSS_SEAT, 'boss seat defined');
+assert.equal(mv.isWalkable(mv.BOSS_SEAT.x, mv.BOSS_SEAT.y), false, 'boss seat is behind the solid boss desk');
+assert.ok(mv.findPath(mv.BOSS_SEAT, mv.CAFE_SPOTS[0]), 'boss can path out of the desk seat');
 assert.equal(mv.findPath(mv.BOSS_SEAT, { x: 5, y: 5 }), null, 'cannot path into outer wall');
 // A path between room doors exists (kitchen / meeting room / boss corridor).
 assert.ok(mv.findPath(mv.CAFE_SPOTS[0], mv.BOSS_SEAT), 'kitchen connected to boss office');
@@ -234,7 +238,7 @@ assert.equal(mv.STATIONS.length, 14);
     const sim = anim.ai.get('boss-1');
     if (t === 0) { sim.cafeWant = false; sim.cafeTaken = true; }
     const p = anim.pos.get('boss-1');
-    assert.ok(mv.isWalkable(p.x, p.y), 'boss idle position stays walkable');
+    assert.ok(mv.isWalkable(p.x, p.y) || near(p, mv.BOSS_SEAT, 26), 'boss idle position stays walkable (or seated behind the desk)');
     maxDisp = Math.max(maxDisp, Math.hypot(p.x - mv.BOSS_SEAT.x, p.y - mv.BOSS_SEAT.y));
   }
   assert.ok(maxDisp > 12, `idle Boss leaves his desk for a walk (${maxDisp.toFixed(1)}px)`);

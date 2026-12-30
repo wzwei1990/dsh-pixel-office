@@ -95,6 +95,12 @@ function makeHarness(config = {}) {
   function emit(event, ...args) {
     for (const cb of listeners.get(event) || []) cb(...args);
   }
+  async function preStep(payload, messages) {
+    const callbacks = listeners.get('agent/pre-step') || [];
+    let index = 0;
+    const next = async () => (index < callbacks.length ? callbacks[index++](payload, next) : { kind: 'enter', messages });
+    return next();
+  }
   function fakeReq({ method = 'GET', url = '/', headers = {}, body } = {}) {
     const req = new EventEmitter();
     req.method = method; req.url = url; req.headers = headers; req.destroy = () => {};
@@ -118,7 +124,7 @@ function makeHarness(config = {}) {
     for (const dispose of calls.disposed) { try { dispose(); } catch {} }
     fs.rmSync(tmp, { recursive: true, force: true });
   }
-  return { ctx, tools, calls, liveAgents, addRoot, command, getView, cleanup, emit, sections };
+  return { ctx, tools, calls, liveAgents, addRoot, command, getView, cleanup, emit, sections, preStep };
 }
 
 async function runTool(h, name, args, exec) {
@@ -156,6 +162,37 @@ assert.equal(ruleSection.text({ session: { id: 'mnemon-review-owner-v1-00000000-
 const hRuleOff = makeHarness({ delegationRule: false });
 assert.equal(hRuleOff.sections.length, 0, 'delegation rule can be disabled by config');
 await hRuleOff.cleanup();
+
+// 0b. Quiet standby: auto-provisioned members' initial settlement notice does not wake the Boss.
+{
+  const hQuiet = makeHarness();
+  const rootQ = hQuiet.addRoot('session-q', { cwd: 'E:/proj-q', title: '静默待命' });
+  const execQ = { agent: rootQ, signal: new AbortController().signal };
+  await runTool(hQuiet, 'team_setup', { preset: 'software' }, execQ);
+  const vq = await hQuiet.getView();
+  const quietMembers = vq.agents.filter((a) => a.teamId === 'session-q' && a.kind !== 'boss');
+  assert.ok(quietMembers.every((a) => a.quietSettlements === 1), 'auto-provisioned members start with a quiet initial settlement');
+  const explicitHire = await runTool(hQuiet, 'team_spawn_agent', { role: 'Legal', prompt: '直接完成一份合同审查' }, execQ);
+  assert.equal((await hQuiet.getView()).agents.find((a) => a.id === explicitHire.agentId).quietSettlements, 0, 'explicit task hire keeps native completion notification');
+  const engineerQ = quietMembers.find((a) => a.role === 'Engineer');
+  const testerQ = quietMembers.find((a) => a.role === 'Tester');
+  const sessionQ = { id: 'session-q', header: { cwd: 'E:/proj-q' }, ownEvents: () => [] };
+  const settlement = (senderSessionId, id) => ({ id, role: 'user', content: [{ type: 'text', text: 'Background subagent finished.' }], source: { kind: 'subagent-settled', form: 'notice', senderSessionId, stopReason: 'completed' } });
+  const first = await hQuiet.preStep({ agent: { id: 'session-q', session: sessionQ }, turn: 1, step: 1 }, [settlement(engineerQ.id, 'notice-1')]);
+  assert.equal(first.kind, 'reject', 'quiet standby settlement does not trigger a Boss turn');
+  assert.equal((await hQuiet.getView()).agents.find((a) => a.id === engineerQ.id).quietSettlements, 0);
+  // A later settlement from the same member is a real task completion and is preserved.
+  const second = await hQuiet.preStep({ agent: { id: 'session-q', session: sessionQ }, turn: 2, step: 1 }, [settlement(engineerQ.id, 'notice-2')]);
+  assert.equal(second.kind, 'enter', 'real completion settlement is not filtered');
+  assert.equal(second.messages.length, 1);
+  assert.equal(second.messages[0].id, 'notice-2');
+  // Mixed batch: quiet notice is dropped, the genuine user message survives.
+  const userMsg = { id: 'user-1', role: 'user', content: [{ type: 'text', text: '继续处理' }], source: { kind: 'user' } };
+  const mixed = await hQuiet.preStep({ agent: { id: 'session-q', session: sessionQ }, turn: 3, step: 1 }, [userMsg, settlement(testerQ.id, 'notice-3')]);
+  assert.equal(mixed.kind, 'enter');
+  assert.deepEqual(mixed.messages.map((m) => m.id), ['user-1']);
+  await hQuiet.cleanup();
+}
 
 async function finishTurn(agentId, text) {
   h.emit('session/event', { id: agentId }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] }, usage: { inputTokens: 10, outputTokens: 5 }, source: { model: 'mock-model' } } });

@@ -28,13 +28,14 @@ dsh plugin --profile web add github:wzwei1990/dsh-pixel-office
 4. **看活动 / 终端 / 任务 / 记忆**：Command Center 四个页签——「活动」按时间列 tool/assistant/user/system/error；「终端」用 `$`/`>` 行样式看最近轨迹；「任务」列任务与依赖（`↳ 依赖: …`）以及 QUEUE 条目（排队中 / 已送达）；「记忆」显示该成员匹配到的 `dsh-mnemon` 共享记忆摘要（只读）。
 5. **审批**：子成员触发需要审批的工具时，Command Center 顶部出现「⚠ 待审批 · 成员 · 工具」卡片，点「允许一次 / 拒绝」直接回传给该子会话（`approval/request` 的 `allowed-once / rejected`）；点「交给 DSH 原生审批」或等待超过 `approvalWaitMs`（默认 90 秒）会回退到 DSH 原生审批 UI。Boss 自己的审批始终走原生 UI。
 6. **排队 QUEUE**：Command Center 底部选择目标（Boss 或某成员）、输入内容后回车/「发送 →」。给 Boss 排队走 `agent.followup`（当前轮结束后作为下一轮用户消息处理）；给成员走 `sendMessage`（运行中下一步送达 / 空闲起新回合）。任务页签里的 QUEUE 列表会显示「排队中 → 已送达」。
-7. **统计与视觉**：标题栏显示各状态人数与累计 `↑ tokens ↓ tokens`、工具调用数、任务数；成员卡有昵称、角色、模型、当前工具/任务、`ctx tokens/window` 进度条与更新时间。小人走动参考 Munder Difflin：工作留工位、等待审批去等待区、协作工具 `team_*` 去会议桌；**空闲时（包括空闲的 Boss）按 8px 网格 BFS 寻路随机闲逛**（随机停顿 1–4s、每次在约 96px 内选可行走格、48px/s），闲逛 30s 后走回自己的工位休息 30s 再继续，偶尔会去茶水间待 8–14s（最多 2 人同时）；新任务到达会立即打断闲逛回工位。完成时冒星光。
+7. **统计与视觉**：标题栏显示各状态人数与累计 `↑ tokens ↓ tokens`、工具调用数、任务数；成员卡有昵称、角色、模型、当前工具/任务、`ctx tokens/window` 进度条与更新时间。小人走动参考 Munder Difflin：工作留工位、等待审批去等待区、协作工具 `team_*` 去会议桌；**空闲时（包括空闲的 Boss）按 8px 网格 BFS 寻路随机闲逛**（随机停顿 1–4s、每次在约 96px 内选可行走格、48px/s），闲逛 30s 后走回自己的工位休息 30s 再继续，偶尔会去茶水间待 8–14s（最多 2 人同时）；新任务到达会立即打断闲逛回工位。碰撞按人物身体尺寸留净空：桌子碰撞体积加宽并向下延伸，走道不会再压着桌面走过去；主管桌/会议桌/柜子也是实体，Boss 通过主管桌后方“起身点”进出座位。完成时冒星光。
 8. **记忆摘要**：默认自动探测 `dsh-mnemon` 的共享数据目录（`MNEMON_DATA_DIR`，或 profile `cordis.patch.yml` 中 `dsh-mnemon` 的 `dataDir`），读 `runtime/memories.json` 按成员名/角色匹配最近条目；找不到时面板左下角显示 `memory · —`。
 9. **自动协作 + 自动汇总（`team_run`）**：对 Boss 说「用 `team_run` 完成 X，自己拆任务并汇总」，或由 Boss 调 `team_run({ goal, tasks: [{ id, title, task, assignee, dependsOn }] })`：
    - Host 按 `dependsOn` 组成任务 DAG（校验未知依赖/环）；没有依赖的就绪任务自动派给空闲成员，同一成员一次只跑一个任务；缺失的 assignee 角色按需招聘；
    - 上游任务完成后，结果自动注入下游任务的提示词（不用 Boss 手工转交）；成员之间也可以用 `team_send_message` 直接联系对方，收件人会看到 `[来自 昵称（角色）的消息]`；
    - 全部任务完成后，自动选一个空闲成员（优先 Writer / Analyst / Editor / Reviewer…）把各任务结果写成一份中文汇总；`summarize:false` 则直接汇编原始结果；默认等待完成并在工具结果里返回 `summary`（同时写入状态与面板「任务」页签的「团队协作汇总」），`wait:false` 可后台运行、稍后用 `team_get_status` 查看。
    - **默认派活规则**：插件通过 `ctx.systemPrompt.section()` 只给根会话（Boss）追加一条系统提示（不是聊天消息，也不会注入子智能体），提醒 Boss 遇到多步骤/可拆分的任务优先用 `team_run`，不要独自全做；配置 `delegationRule: false` 可关闭。子智能体各自独立上下文：`team_run` 只把该任务直接依赖的上游任务**最终结果**（每项约 2000 字、总计约 12000 字上限）附给下游；并行兄弟任务互不可见，除非增加 `dependsOn` 或用 `team_send_message` 直接联系；不会共享完整对话/工具历史。
+   - **静默待命**：自动招来的默认/预设成员首次“就位待命”结束产生的 DSH 原生完成通知由 Host 在 `agent/pre-step` 过滤掉，不会唤醒 Boss 回复“收到，Writer 已待命”；只有真正派发的任务完成通知才正常回传。
 
 ### 团队模型（多会话 / 多 Boss）
 

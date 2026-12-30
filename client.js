@@ -633,6 +633,9 @@ window.__ModuleLoader__.load({
     const WANDER_RADIUS_TILES = 12; // ~96px reach (Munder: 6 tiles × 16px)
     const MAX_CAFE = 2;
     const BOSS_SEAT = { x: 131, y: 170 };
+    // Stand-up point just behind the boss desk; the final 24px into the seat
+    // goes behind the desk (the sprite is drawn before the desk front).
+    const BOSS_APPROACH = { x: 131, y: 146 };
     const MEETING_SPOTS = [{ x: 392, y: 232 }, { x: 446, y: 232 }, { x: 500, y: 232 }, { x: 560, y: 232 }];
     // Waiting spots along the open strip south of the main desk bank.
     const WAITING_SPOTS = [
@@ -647,6 +650,8 @@ window.__ModuleLoader__.load({
         { x: 0, y: 0, w: 16, h: H }, { x: W - 16, y: 0, w: 16, h: H },
         // boss office walls (door gap y 198..246 on the right)
         { x: 252, y: 52, w: 10, h: 146 }, { x: 252, y: 246, w: 10, h: 56 }, { x: 6, y: 294, w: 256, h: 8 },
+        // boss desk + filing cabinet
+        { x: 40, y: 154, w: 182, h: 70 }, { x: 8, y: 62, w: 42, h: 54 },
         // meeting room walls (left gap y 150..200, bottom gap x 430..486)
         { x: 292, y: 52, w: 8, h: 98 }, { x: 292, y: 200, w: 8, h: 50 },
         { x: 292, y: 244, w: 138, h: 8 }, { x: 486, y: 244, w: 166, h: 8 },
@@ -656,8 +661,8 @@ window.__ModuleLoader__.load({
         // kitchen furniture: counter + coffee machine, fridge, shelf, water cooler
         { x: 732, y: 342, w: 132, h: 68 }, { x: 892, y: 348, w: 54, h: 104 },
         { x: 880, y: 458, w: 62, h: 50 }, { x: 708, y: 504, w: 30, h: 56 },
-        // meeting table + chairs
-        { x: 360, y: 104, w: 220, h: 80 },
+        // meeting table + chairs (table expanded for body clearance below it)
+        { x: 350, y: 96, w: 240, h: 120 },
         { x: 384, y: 82, w: 16, h: 14 }, { x: 446, y: 82, w: 16, h: 14 }, { x: 508, y: 82, w: 16, h: 14 },
         { x: 384, y: 196, w: 16, h: 14 }, { x: 446, y: 196, w: 16, h: 14 }, { x: 508, y: 196, w: 16, h: 14 },
         { x: 338, y: 136, w: 16, h: 14 }, { x: 592, y: 136, w: 16, h: 14 },
@@ -665,7 +670,9 @@ window.__ModuleLoader__.load({
         { x: 634, y: 276, w: 28, h: 38 }, { x: 226, y: 228, w: 24, h: 36 },
         { x: 268, y: 552, w: 24, h: 36 }, { x: 648, y: 552, w: 24, h: 36 },
       ];
-      STATIONS.forEach((st) => rects.push({ x: st.x - 3, y: st.y - 32, w: 110, h: 78 }));
+      // Characters are ~20px wide and ~40px tall above the feet anchor; reserve
+      // side + below-desk clearance so bodies never walk through desk tops.
+      STATIONS.forEach((st) => rects.push({ x: st.x - 11, y: st.y - 32, w: 126, h: 102 }));
       return rects;
     })();
     const WALK_COLS = Math.floor(W / TILE);
@@ -708,7 +715,16 @@ window.__ModuleLoader__.load({
     // 4-direction BFS on the walkability grid, returning tile centers plus the
     // exact final pixel target (same contract as Munder's findPath).
     function findPath(from, to) {
-      if (!from || !to || !isWalkable(to.x, to.y)) return null;
+      if (!from || !to) return null;
+      // The boss "seat" sits behind the desk (inside its collision rect). Route
+      // to the stand-up point just behind the desk, then step into the seat.
+      if (Math.abs(to.x - BOSS_SEAT.x) < 0.5 && Math.abs(to.y - BOSS_SEAT.y) < 0.5) {
+        if (Math.hypot(to.x - from.x, to.y - from.y) <= 0.5) return [];
+        const approach = findPath(from, BOSS_APPROACH);
+        if (!approach) return null;
+        return [...approach, { x: BOSS_SEAT.x, y: BOSS_SEAT.y }];
+      }
+      if (!isWalkable(to.x, to.y)) return null;
       const start = nearestWalkableTile(Math.floor(from.x / TILE), Math.floor(from.y / TILE));
       const goal = nearestWalkableTile(Math.floor(to.x / TILE), Math.floor(to.y / TILE));
       if (!start || !goal) return null;
