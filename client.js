@@ -41,7 +41,7 @@ window.__ModuleLoader__.load({
       offline: '未连接到 Host 像素办公室服务',
       waitingApproval: '等待审批', thinkingBubble: 'thinking…', doneBubble: '✓ 完成',
       addAgent: '+ 添加成员', addTitle: '添加团队成员', roleLabel: '角色',
-      rolePlaceholder: '例如 Researcher', nameLabel: '名字（可选）', namePlaceholder: '例如 Lin',
+      rolePlaceholder: '例如 Researcher', nameLabel: '昵称（可选）', namePlaceholder: '例如 小林、阿研',
       promptLabel: '初始任务', promptPlaceholder: '先说明你负责什么，然后待命等待 Boss 派发任务',
       confirmAdd: '派出', cancel: '取消', adding: '派出中…',
       noBoss: '还没有 Boss：先在对话里调用一次 team_* 工具',
@@ -51,6 +51,7 @@ window.__ModuleLoader__.load({
       team: '团队',
       approvals: '待审批', allowOnce: '允许一次', reject: '拒绝', nativeApproval: '交给 DSH 原生审批',
       statTools: '工具', statTasks: '任务', statQueued: '排队',
+      runsSection: '团队协作汇总', runRunning: '执行中', runSummarizing: '汇总中', runCompleted: '已完成', runFailed: '有失败',
       deps: '依赖', queueSection: '队列（QUEUE）', queueQueued: '排队中', queueDelivered: '已送达',
     };
     const EN = {
@@ -75,7 +76,7 @@ window.__ModuleLoader__.load({
       offline: 'Host pixel-office service is not reachable',
       waitingApproval: 'awaiting approval', thinkingBubble: 'thinking…', doneBubble: '✓ done',
       addAgent: '+ add agent', addTitle: 'Add team member', roleLabel: 'Role',
-      rolePlaceholder: 'e.g. Researcher', nameLabel: 'Name (optional)', namePlaceholder: 'e.g. Lin',
+      rolePlaceholder: 'e.g. Researcher', nameLabel: 'Nickname (optional)', namePlaceholder: 'e.g. Alex',
       promptLabel: 'First task', promptPlaceholder: 'Say what you own, then stand by for Boss tasks',
       confirmAdd: 'Spawn', cancel: 'Cancel', adding: 'Spawning…',
       noBoss: 'No Boss yet: call a team_* tool from chat first',
@@ -85,6 +86,7 @@ window.__ModuleLoader__.load({
       team: 'Team',
       approvals: 'Pending approval', allowOnce: 'Allow once', reject: 'Reject', nativeApproval: 'Use DSH approval UI',
       statTools: 'tools', statTasks: 'tasks', statQueued: 'queued',
+      runsSection: 'TEAM RUNS', runRunning: 'running', runSummarizing: 'summarising', runCompleted: 'completed', runFailed: 'failed',
       deps: 'depends on', queueSection: 'QUEUE', queueQueued: 'queued', queueDelivered: 'delivered',
     };
 
@@ -107,9 +109,11 @@ window.__ModuleLoader__.load({
       { body: '#c05783', dark: '#6f2c49', hair: '#3b2416', skin: '#edc19a' },
     ];
     const STATIONS = [
-      { x: 668, y: 96 }, { x: 812, y: 96 },
-      { x: 12, y: 352 }, { x: 124, y: 352 }, { x: 236, y: 352 }, { x: 348, y: 352 }, { x: 460, y: 352 }, { x: 572, y: 352 },
-      { x: 12, y: 466 }, { x: 124, y: 466 }, { x: 236, y: 466 }, { x: 348, y: 466 }, { x: 460, y: 466 }, { x: 572, y: 466 },
+      // main open-plan bank: two rows of five
+      { x: 14, y: 340 }, { x: 146, y: 340 }, { x: 278, y: 340 }, { x: 410, y: 340 }, { x: 542, y: 340 },
+      { x: 14, y: 472 }, { x: 146, y: 472 }, { x: 278, y: 472 }, { x: 410, y: 472 }, { x: 542, y: 472 },
+      // annex by the window: two rows of two
+      { x: 668, y: 96 }, { x: 812, y: 96 }, { x: 668, y: 246 }, { x: 812, y: 246 },
     ];
     const TOOL_NAMES = {
       ops_bash: 'Bash', team_spawn_agent: 'Agent', team_assign_task: 'Agent', team_send_message: 'Message',
@@ -124,8 +128,11 @@ window.__ModuleLoader__.load({
       for (let i = 0; i < str.length; i += 1) hash = (hash * 31 + str.charCodeAt(i)) | 0;
       return Math.abs(hash);
     }
+    function displayName(agent) {
+      return String((agent && (agent.nickname || agent.name)) || (agent && agent.role) || (agent && agent.id) || '?');
+    }
     function shortName(agent, max = 10) {
-      const name = String(agent.name || agent.role || agent.id || '?');
+      const name = displayName(agent);
       return name.length > max ? name.slice(0, max - 1) + '…' : name;
     }
     function toolLabel(name) {
@@ -250,10 +257,9 @@ window.__ModuleLoader__.load({
       g.fillRect(x + 32, y - 32, 40, 30);
       g.fillStyle = '#20353c';
       g.fillRect(x + 35, y - 29, 34, 22);
-      g.fillStyle = '#9fd6c8';
-      g.fillRect(x + 38, y - 26, 14, 2);
-      g.fillRect(x + 38, y - 21, 24, 2);
-      g.fillRect(x + 38, y - 16, 10, 2);
+      // empty/idle monitors stay dark; drawScreen() lights the active ones
+      g.fillStyle = '#35515a';
+      g.fillRect(x + 38, y - 26, 3, 3);
       // keyboard
       g.fillStyle = '#f1e8d4';
       g.fillRect(x + 38, y + 8, 28, 7);
@@ -628,9 +634,9 @@ window.__ModuleLoader__.load({
     const MAX_CAFE = 2;
     const BOSS_SEAT = { x: 131, y: 170 };
     const MEETING_SPOTS = [{ x: 392, y: 232 }, { x: 446, y: 232 }, { x: 500, y: 232 }, { x: 560, y: 232 }];
-    // Waiting spots in the open area by the boss office / meeting room exit.
+    // Waiting spots along the open strip south of the main desk bank.
     const WAITING_SPOTS = [
-      { x: 676, y: 216 }, { x: 720, y: 236 }, { x: 664, y: 256 }, { x: 744, y: 272 }, { x: 676, y: 294 },
+      { x: 132, y: 568 }, { x: 258, y: 578 }, { x: 396, y: 572 }, { x: 528, y: 568 }, { x: 620, y: 572 },
     ];
     // Café / break-room spots in the kitchen (open floor below the counter).
     const CAFE_SPOTS = [{ x: 744, y: 444 }, { x: 792, y: 460 }, { x: 840, y: 444 }];
@@ -907,11 +913,6 @@ window.__ModuleLoader__.load({
           if (res.moved) moving.add(id);
         };
 
-        if (isBoss) {
-          goFixed();
-          continue;
-        }
-
         const status = agent.status || 'idle';
         const idleLike = status === 'idle' || status === 'done';
         if (!idleLike) {
@@ -934,7 +935,7 @@ window.__ModuleLoader__.load({
           sim.pathIndex = 0;
         }
 
-        const seat = seatTarget(subIndex.get(id) ?? 0);
+        const seat = isBoss ? { x: BOSS_SEAT.x, y: BOSS_SEAT.y } : seatTarget(subIndex.get(id) ?? 0);
         switch (sim.phase) {
           case 'linger': {
             sim.lingerMs += dtMs;
@@ -1089,10 +1090,12 @@ window.__ModuleLoader__.load({
       const bosses = agents.filter((a) => a.kind === 'boss');
       const subs = agents.filter((a) => a.kind !== 'boss');
 
-      // desks for up to 10 subagents
-      subs.slice(0, STATIONS.length).forEach((agent, i) => {
-        drawDesk(g, STATIONS[i]);
-        drawScreen(g, STATIONS[i], agent, time);
+      // fixed row of 14 workstations (like Munder Difflin): every desk is always
+      // drawn, occupied or not; only desks with a member get a live screen.
+      STATIONS.forEach((st, i) => {
+        drawDesk(g, st);
+        const agent = subs[i];
+        if (agent) drawScreen(g, st, agent, time);
       });
       // plants around the open area
       drawPlant(g, 648, 300);
@@ -1161,7 +1164,7 @@ window.__ModuleLoader__.load({
 
     function Avatar({ agent, size }) {
       const ref = useRef(null);
-      const sig = agent ? [agent.id, agent.name, agent.role, agent.status, agent.kind].join('|') : '';
+      const sig = agent ? [agent.id, agent.name, agent.nickname, agent.role, agent.status, agent.kind].join('|') : '';
       useEffect(() => {
         if (ref.current) drawAvatar(ref.current, agent);
       }, [sig]);
@@ -1388,7 +1391,7 @@ window.__ModuleLoader__.load({
         try {
           await postCommand({
             action: 'spawn', teamId: effectiveTeamId || undefined,
-            role, name: addName.trim() || undefined, prompt: addPrompt.trim() || undefined,
+            role, nickname: addName.trim() || undefined, prompt: addPrompt.trim() || undefined,
           });
           setAddOpen(false);
           setAddRole('');
@@ -1421,6 +1424,11 @@ window.__ModuleLoader__.load({
       const taskList = ((view && Array.isArray(view.tasks)) ? view.tasks : []).filter((task) => inTeam(task.agentId));
       const queueList = ((view && Array.isArray(view.queue)) ? view.queue : []).filter((entry) => inTeam(entry.to));
       const pendingApprovals = ((view && Array.isArray(view.pendingApprovals)) ? view.pendingApprovals : []).filter((ap) => inTeam(ap.agentId));
+      const agentById = new Map(agents.map((a) => [a.id, a]));
+      const labelFor = (id, fallback) => {
+        const found = id ? agentById.get(id) : null;
+        return found ? displayName(found) : (fallback || id || '');
+      };
 
       const statusText = (s) => t(s || 'idle');
       const statusPill = (s) => h('span', {
@@ -1444,19 +1452,35 @@ window.__ModuleLoader__.load({
             return h('div', { key: i, className: 'po-term-line', 'data-kind': item.kind }, prefix + item.text);
           });
           return h('div', { className: 'po-terminal', ref: terminalRef },
-            h('div', { className: 'po-term-line po-term-muted' }, '# ' + (active ? active.name + ' · ' + (active.role || '') : '')),
+            h('div', { className: 'po-term-line po-term-muted' }, '# ' + (active ? displayName(active) + ' · ' + (active.role || '') : '')),
             lines.length ? lines : h('div', { className: 'po-term-line po-term-muted' }, t('emptyFeed')),
             active && active.lastSummary ? h('div', { className: 'po-term-line po-term-summary' }, '> ' + active.lastSummary) : null,
           );
         }
         if (tab === 'tasks') {
           const nodes = [];
+          const runList = ((view && Array.isArray(view.runs)) ? view.runs : []).filter((run) => inTeam(run.teamId || run.bossId));
+          const runStatus = (s) => s === 'completed' ? t('runCompleted')
+            : s === 'failed' ? t('runFailed')
+            : s === 'summarizing' ? t('runSummarizing') : t('runRunning');
+          if (runList.length) {
+            nodes.push(h('div', { key: 'runs-head', className: 'po-section' }, t('runsSection')));
+            runList.slice().reverse().forEach((run, i) => nodes.push(h('div', { key: run.id || i, className: 'po-run' },
+              h('div', { className: 'po-run-head' },
+                h('span', { className: 'po-task-status', 'data-status': run.status === 'failed' ? 'error' : (run.status === 'completed' ? 'done' : 'running') }, runStatus(run.status)),
+                h('span', { className: 'po-run-goal' }, run.goal || ''),
+              ),
+              run.summary
+                ? h('div', { className: 'po-run-summary' }, run.summary)
+                : h('div', { className: 'po-empty' }, run.status === 'summarizing' ? t('runSummarizing') : t('runRunning')),
+            )));
+          }
           if (!taskList.length) nodes.push(h('div', { key: 'empty-tasks', className: 'po-empty' }, t('emptyTasks')));
           else taskList.forEach((task) => nodes.push(h('div', { key: task.id, className: 'po-task' },
             h('div', { className: 'po-task-row' },
               h('span', { className: 'po-task-status', 'data-status': task.status }, task.status),
               h('span', { className: 'po-task-title' }, task.title),
-              h('span', { className: 'po-task-meta' }, task.agentName || task.agentId || ''),
+              h('span', { className: 'po-task-meta' }, labelFor(task.agentId, task.agentName)),
             ),
             (task.dependsOn && task.dependsOn.length)
               ? h('div', { className: 'po-task-deps' }, '↳ ' + t('deps') + ': ' + task.dependsOn.map((dep) => {
@@ -1470,7 +1494,7 @@ window.__ModuleLoader__.load({
           else queueList.slice().reverse().forEach((entry, i) => nodes.push(h('div', { key: entry.id || i, className: 'po-queue-item', 'data-status': entry.status },
             h('span', { className: 'po-task-status', 'data-status': entry.status === 'queued' ? 'running' : 'done' }, entry.status === 'queued' ? t('queueQueued') : t('queueDelivered')),
             h('span', { className: 'po-task-title' }, entry.content),
-            h('span', { className: 'po-task-meta' }, entry.toName || entry.to || ''),
+            h('span', { className: 'po-task-meta' }, labelFor(entry.to, entry.toName)),
           )));
           return nodes;
         }
@@ -1497,11 +1521,12 @@ window.__ModuleLoader__.load({
           h('div', { className: 'po-card-avatar' }, h(Avatar, { agent, size: 40 })),
           h('div', { className: 'po-card-body' },
             h('div', { className: 'po-card-name-row' },
-              h('span', { className: 'po-card-name' }, agent.name),
+              h('span', { className: 'po-card-name' }, displayName(agent)),
               agent.kind === 'boss' ? h('span', { className: 'po-role-badge' }, 'BOSS') : null,
               h('span', { className: 'po-pill po-pill-sm', style: { color: STATUS_COLOR[agent.status] || STATUS_COLOR.idle, background: STATUS_BG[agent.status] || STATUS_BG.idle } }, statusText(agent.status)),
             ),
             agent.kind === 'boss' ? h('div', { className: 'po-card-line po-card-team' }, '⛺ ' + (currentTeam ? currentTeam.title : '')) : null,
+            agent.kind !== 'boss' ? h('div', { className: 'po-card-line po-card-role-line' }, '◇ ' + (agent.role || '')) : null,
             h('div', { className: 'po-card-line' }, '◈ ' + model),
             h('div', { className: 'po-card-line po-card-tool' }, tool),
             ctxRatio > 0
@@ -1517,7 +1542,7 @@ window.__ModuleLoader__.load({
 
       const activeDetail = active ? h('div', { className: 'po-detail' },
         h('div', { className: 'po-detail-row' },
-          h('span', { className: 'po-detail-name' }, active.name),
+          h('span', { className: 'po-detail-name' }, displayName(active)),
           h('span', { className: 'po-detail-role' }, active.role || ''),
           statusPill(active.status),
           active.currentTool ? h('span', { className: 'po-tool-chip' }, '⚙ ' + toolLabel(active.currentTool)) : null,
@@ -1530,7 +1555,7 @@ window.__ModuleLoader__.load({
             : null,
           h('button', {
             type: 'button', className: 'po-btn po-btn-warn', disabled: busy, title: t('removeHint'),
-            onClick: () => runCommand({ action: 'remove', teamId: effectiveTeamId, agentId: active.id }, '已移除 ' + active.name),
+            onClick: () => runCommand({ action: 'remove', teamId: effectiveTeamId, agentId: active.id }, '已移除 ' + displayName(active)),
           }, t('removeMember')),
           h('input', {
             className: 'po-input po-detail-input', value: draft, placeholder: t('sendPlaceholder'),
@@ -1559,7 +1584,7 @@ window.__ModuleLoader__.load({
 
       const approvalBox = pendingApprovals.length ? h('div', { className: 'po-approvals' },
         pendingApprovals.map((ap) => h('div', { key: ap.id, className: 'po-approval' },
-          h('div', { className: 'po-approval-head' }, '⚠ ' + t('approvals') + ' · ' + ap.agentName + ' · ' + ap.toolName),
+          h('div', { className: 'po-approval-head' }, '⚠ ' + t('approvals') + ' · ' + labelFor(ap.agentId, ap.agentName) + ' · ' + ap.toolName),
           ap.reason ? h('div', { className: 'po-approval-reason' }, ap.reason) : null,
           h('div', { className: 'po-approval-actions' },
             h('button', { type: 'button', className: 'po-btn po-btn-go', disabled: busy, onClick: () => runCommand({ action: 'approval', id: ap.id, decision: 'allowed-once' }, '已允许一次') }, t('allowOnce')),
@@ -1635,7 +1660,7 @@ window.__ModuleLoader__.load({
               h('div', { className: 'po-cc-titles' },
                 h('div', { className: 'po-cc-title' }, t('commandCenter')),
                 h('div', { className: 'po-cc-sub' },
-                  active ? h('span', null, (active.kind === 'boss' && currentTeam ? active.name + ' · ' + currentTeam.title : active.name) + ' · ' + statusText(active.status) + (active.currentTool ? ' · ' + toolLabel(active.currentTool) : '')) : h('span', null, t('runsFloor')),
+                  active ? h('span', null, (active.kind === 'boss' && currentTeam ? displayName(active) + ' · ' + currentTeam.title : displayName(active)) + ' · ' + statusText(active.status) + (active.currentTool ? ' · ' + toolLabel(active.currentTool) : '')) : h('span', null, t('runsFloor')),
                 ),
               ),
             ),
@@ -1705,6 +1730,7 @@ window.__ModuleLoader__.load({
 }
 .po-team-label { color: #6b5f47; font-size: 10.5px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .po-card-team { color: #8a5a12; }
+.po-card-role-line { color: #8a5a12; }
 .po-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .po-brand-mark { color: #d9a33a; font-size: 15px; line-height: 1; }
 .po-sub { font-size: 10px; letter-spacing: 2px; color: #8a7442; }
@@ -1803,6 +1829,10 @@ window.__ModuleLoader__.load({
 .po-btn-go:hover:not(:disabled) { background: #c3e8d6; border-color: #14503b; }
 .po-task-status { flex: none; font-size: 8px; font-weight: 800; padding: 1px 4px; border-radius: 2px; background: #efe7d2; color: #6b5f47; text-transform: uppercase; }
 .po-task-status[data-status="running"] { background: #d9f0e4; color: #1f6b4f; }
+.po-run { display: flex; flex-direction: column; gap: 4px; padding: 6px 7px; border: 1px solid #d6c9a8; border-radius: 4px; background: #fffaf0; }
+.po-run-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.po-run-goal { font-size: 11px; font-weight: 700; color: #241f19; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.po-run-summary { font-size: 10.5px; line-height: 1.45; color: #3a3323; white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow: auto; }
 .po-task-title { flex: 1; word-break: break-word; }
 .po-task-meta { flex: none; font-size: 9px; color: #9a8c6c; }
 .po-mem-item { padding: 4px 0; border-bottom: 1px dashed #e4d9bd; word-break: break-word; }

@@ -133,7 +133,7 @@ async function getView() {
 apply(ctx, { stateFile, mnemonDataDir: mnemonDir, defaultMembers: [] });
 
 // 1. tools registered
-for (const name of ['team_spawn_agent', 'team_assign_task', 'team_send_message', 'team_interrupt', 'team_remove_agent', 'team_setup', 'team_get_status']) {
+for (const name of ['team_spawn_agent', 'team_assign_task', 'team_send_message', 'team_interrupt', 'team_remove_agent', 'team_setup', 'team_run', 'team_get_status']) {
   assert.ok(tools.has(name), `tool ${name} registered`);
 }
 

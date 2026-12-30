@@ -17,33 +17,35 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const name = 'pixel-office';
-export const inject = ['tools', 'webServer'];
+export const inject = ['tools', 'webServer', 'systemPrompt'];
 
 const ROUTE_PREFIX = '/pixel-office';
 const MAX_SUMMARY = 240;
 const MAX_MESSAGES = 60;
 const MAX_TASKS = 60;
+const MAX_RUNS = 20;
 
 export function apply(ctx, rawConfig = {}) {
   const config = rawConfig && typeof rawConfig === 'object' ? rawConfig : {};
   const provider = typeof config.provider === 'string' && config.provider.trim() ? config.provider.trim() : 'spawn';
+  const delegationRuleEnabled = config.delegationRule !== false;
   const stateFile = resolveStateFile(config);
   const DEFAULT_TEAM = [
-    { role: 'Researcher', name: 'researcher', prompt: '你是团队的研究员（Researcher）：负责调研、检索资料并给出带依据的结论。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
-    { role: 'Analyst', name: 'analyst', prompt: '你是团队的分析员（Analyst）：负责数据与逻辑分析并输出结论。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
-    { role: 'Writer', name: 'writer', prompt: '你是团队的写作者（Writer）：负责把结论整理成清晰成稿。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+    { role: 'Researcher', name: 'researcher', nickname: '林溪', prompt: '你是团队的研究员（Researcher）：负责调研、检索资料并给出带依据的结论。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+    { role: 'Analyst', name: 'analyst', nickname: '周衡', prompt: '你是团队的分析员（Analyst）：负责数据与逻辑分析并输出结论。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+    { role: 'Writer', name: 'writer', nickname: '苏禾', prompt: '你是团队的写作者（Writer）：负责把结论整理成清晰成稿。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
   ];
   const TEAM_PRESETS = {
     knowledge: DEFAULT_TEAM,
     software: [
-      { role: 'Engineer', name: 'engineer', prompt: '你是团队的工程师（Engineer）：负责实现代码、运行命令并验证改动。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
-      { role: 'Reviewer', name: 'reviewer', prompt: '你是团队的评审（Reviewer）：负责审查代码/方案的正确性、风险与边界。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
-      { role: 'Tester', name: 'tester', prompt: '你是团队的测试（Tester）：负责设计并执行验证用例、复现与回归检查。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+      { role: 'Engineer', name: 'engineer', nickname: '陆川', prompt: '你是团队的工程师（Engineer）：负责实现代码、运行命令并验证改动。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+      { role: 'Reviewer', name: 'reviewer', nickname: '顾言', prompt: '你是团队的评审（Reviewer）：负责审查代码/方案的正确性、风险与边界。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+      { role: 'Tester', name: 'tester', nickname: '沈星', prompt: '你是团队的测试（Tester）：负责设计并执行验证用例、复现与回归检查。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
     ],
     content: [
-      { role: 'Researcher', name: 'researcher', prompt: '你是团队的调研员（Researcher）：负责搜集素材与事实依据。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
-      { role: 'Writer', name: 'writer', prompt: '你是团队的写作者（Writer）：负责把素材整理成清晰成稿。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
-      { role: 'Editor', name: 'editor', prompt: '你是团队的编辑（Editor）：负责校对、统一风格与事实核查。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+      { role: 'Researcher', name: 'researcher', nickname: '林溪', prompt: '你是团队的调研员（Researcher）：负责搜集素材与事实依据。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+      { role: 'Writer', name: 'writer', nickname: '苏禾', prompt: '你是团队的写作者（Writer）：负责把素材整理成清晰成稿。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+      { role: 'Editor', name: 'editor', nickname: '叶青', prompt: '你是团队的编辑（Editor）：负责校对、统一风格与事实核查。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
     ],
   };
   /**
@@ -64,6 +66,76 @@ export function apply(ctx, rawConfig = {}) {
   }
   // Internal background sessions (e.g. dsh-mnemon idle-review owners) are not user Bosses.
   const INTERNAL_SESSION_RE = /^mnemon-(?:review-owner|review|task|run)-v\d+-[0-9a-f-]{36}$/i;
+  // Human-friendly display nicknames. The technical `name` stays unchanged so
+  // existing tool routing / session addressing keeps working.
+  const NICKNAME_POOL = [
+    '林溪', '周衡', '苏禾', '陆川', '顾言', '沈星', '叶青', '许安', '唐宁', '程远',
+    '江晚', '白露', '阿岚', '小满', '知夏', '云舟', '明远', '书瑶', '景行', '清和',
+  ];
+  const ROLE_NICKNAMES = {
+    researcher: '林溪', analyst: '周衡', writer: '苏禾', engineer: '陆川',
+    reviewer: '顾言', tester: '沈星', editor: '叶青', designer: '知夏',
+  };
+  function displayName(agent) {
+    return (agent && (agent.nickname || agent.name)) || '?';
+  }
+  function ensureNickname(agent, preferred) {
+    if (!agent) return '';
+    const teamId = agent.teamId || agent.id;
+    const explicit = typeof preferred === 'string' ? preferred.trim().slice(0, 24) : '';
+    const current = typeof agent.nickname === 'string' ? agent.nickname.trim().slice(0, 24) : '';
+    const taken = new Set(state.agents
+      .filter((a) => a.id !== agent.id && (a.teamId || a.id) === teamId)
+      .map((a) => (typeof a.nickname === 'string' ? a.nickname.trim() : ''))
+      .filter(Boolean));
+    if (explicit) { agent.nickname = explicit; return explicit; }
+    if (current && !taken.has(current)) { agent.nickname = current; return current; }
+    if (current) {
+      let n = 2;
+      let candidate = `${current} ${n}`;
+      while (taken.has(candidate)) { n += 1; candidate = `${current} ${n}`; }
+      agent.nickname = candidate;
+      return candidate;
+    }
+    if (agent.kind === 'boss') {
+      let candidate = '明远';
+      let n = 2;
+      while (taken.has(candidate)) { candidate = `明远 ${n}`; n += 1; }
+      agent.nickname = candidate;
+      return candidate;
+    }
+    const roleKey = String(agent.role || '').toLowerCase();
+    const roleNick = ROLE_NICKNAMES[roleKey];
+    if (roleNick && !taken.has(roleNick)) { agent.nickname = roleNick; return roleNick; }
+    const seed = String(agent.id || agent.name || roleKey);
+    let hash = 0;
+    for (let i = 0; i < seed.length; i += 1) hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+    const start = hash % NICKNAME_POOL.length;
+    for (let i = 0; i < NICKNAME_POOL.length; i += 1) {
+      const candidate = NICKNAME_POOL[(start + i) % NICKNAME_POOL.length];
+      if (!taken.has(candidate)) { agent.nickname = candidate; return candidate; }
+    }
+    const base = roleNick || NICKNAME_POOL[start] || '成员';
+    let n = 2;
+    while (taken.has(`${base} ${n}`)) n += 1;
+    agent.nickname = `${base} ${n}`;
+    return agent.nickname;
+  }
+  const DELEGATION_RULE = '【像素办公室·默认派活规则】当前会话是 Boss，负责拆解任务、派活与验收，不是独自完成所有工作。遇到多步骤、可拆分或需要不同角色专长的任务，优先调用 team_run({ goal, tasks: [{ id, title, task, assignee, dependsOn? }] })，由 Host 自动派给空闲成员、传递上游结果并汇总；不要自己独自完成全部工作。简单问答或单步操作可直接处理。不要绕过团队直接用内置 subagent 重做。';
+  function delegationRuleText(session) {
+    if (!delegationRuleEnabled) return '';
+    const id = typeof session?.id === 'string' ? session.id : '';
+    if (!id || INTERNAL_SESSION_RE.test(id)) return '';
+    const header = session?.header || {};
+    if (header.origin === 'subagent' || header.parentSession) return '';
+    // Only root (Boss) sessions receive this rule; teammates already have their
+    // own role prompt and must not be told to delegate again.
+    const members = state.agents.filter((a) => a.teamId === id && a.kind !== 'boss');
+    const roster = members.length
+      ? `当前团队：${members.map((a) => `${displayName(a)}（${a.role}）`).join('、')}。`
+      : '当前团队还没有成员；team_run 会按需要自动招人。';
+    return `${DELEGATION_RULE}${roster}`;
+  }
   /** bossId -> in-flight seeding promise */
   const seedingTeams = new Map();
 
@@ -71,6 +143,8 @@ export function apply(ctx, rawConfig = {}) {
   let state = createEmptyState();
   loadState();
   const activations = new Map();
+  const runWaiters = new Map();
+  const kickLocks = new Set();
   /** pending overlay approvals: id -> { id, agentId, agentName, toolName, reason, callId, createdAt, decide } */
   const pendingApprovals = new Map();
   let approvalSeq = 0;
@@ -83,7 +157,7 @@ export function apply(ctx, rawConfig = {}) {
   // ------------------------------------------------------------------ state
 
   function createEmptyState() {
-    return { version: 1, updatedAt: 0, agents: [], tasks: [], messages: [], queue: [] };
+    return { version: 1, updatedAt: 0, agents: [], tasks: [], runs: [], messages: [], queue: [] };
   }
 
   function resolveStateFile() {
@@ -115,10 +189,15 @@ export function apply(ctx, rawConfig = {}) {
         updatedAt: Date.now(),
       })).filter((a) => (a.kind === 'boss' || a.hired === true) && !INTERNAL_SESSION_RE.test(a.id)) : [];
       next.tasks = Array.isArray(parsed.tasks) ? parsed.tasks.slice(-MAX_TASKS) : [];
+      next.runs = Array.isArray(parsed.runs) ? parsed.runs.slice(-MAX_RUNS).map((run) => ({
+        ...run,
+        taskIds: Array.isArray(run.taskIds) ? run.taskIds.map(String) : [],
+      })) : [];
       next.messages = Array.isArray(parsed.messages) ? parsed.messages.slice(-MAX_MESSAGES) : [];
       next.queue = Array.isArray(parsed.queue) ? parsed.queue.slice(-MAX_MESSAGES) : [];
       next.updatedAt = Date.now();
       state = next;
+      for (const agent of state.agents) ensureNickname(agent);
     } catch (error) {
       ctx.logger?.warn?.('pixel-office: failed to read state file', error);
     }
@@ -179,12 +258,15 @@ export function apply(ctx, rawConfig = {}) {
         hired: false,
         autoTeamSeeded: false,
         rosterManaged: false,
+        nickname: '',
         activity: [],
         contextTokens: null,
         contextWindow: null,
         tokensIn: 0,
         tokensOut: 0,
         toolCalls: 0,
+        lastAssistantFull: '',
+        activeTaskId: null,
         createdAt: now(),
         updatedAt: now(),
       };
@@ -203,6 +285,8 @@ export function apply(ctx, rawConfig = {}) {
       if (typeof agent.tokensIn !== 'number') agent.tokensIn = 0;
       if (typeof agent.tokensOut !== 'number') agent.tokensOut = 0;
       if (typeof agent.toolCalls !== 'number') agent.toolCalls = 0;
+      if (typeof agent.lastAssistantFull !== 'string') agent.lastAssistantFull = '';
+      if (typeof agent.activeTaskId !== 'string') agent.activeTaskId = null;
       if (typeof agent.teamTitle !== 'string') agent.teamTitle = '';
       if (typeof agent.workspaceName !== 'string') agent.workspaceName = '';
       if (fields.hired === true) agent.hired = true;
@@ -210,6 +294,7 @@ export function apply(ctx, rawConfig = {}) {
       if (typeof agent.autoTeamSeeded !== 'boolean') agent.autoTeamSeeded = false;
       if (typeof agent.rosterManaged !== 'boolean') agent.rosterManaged = false;
     }
+    ensureNickname(agent, fields.nickname);
     scheduleSave();
     return agent;
   }
@@ -266,6 +351,7 @@ export function apply(ctx, rawConfig = {}) {
     const lower = ref.toLowerCase();
     const matches = (agent) => agent.id === ref
       || String(agent.name || '').toLowerCase() === lower
+      || String(agent.nickname || '').toLowerCase() === lower
       || String(agent.role || '').toLowerCase() === lower;
     const scoped = teamId ? state.agents.filter((agent) => agent.teamId === teamId) : state.agents;
     return scoped.find(matches) || state.agents.find(matches);
@@ -274,6 +360,10 @@ export function apply(ctx, rawConfig = {}) {
   function truncate(text, max = MAX_SUMMARY) {
     const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
     return flat.length > max ? flat.slice(0, max - 1) + '…' : flat;
+  }
+  function clip(text, max = 4000) {
+    const s = String(text ?? '').trim();
+    return s.length > max ? s.slice(0, max - 1) + '…' : s;
   }
 
   function errorText(error) {
@@ -472,6 +562,7 @@ export function apply(ctx, rawConfig = {}) {
         memory: agent.kind === 'boss' ? [] : memoryFor(agent, items),
       })),
       tasks: state.tasks.slice(-20).reverse(),
+      runs: state.runs.slice(-10).reverse(),
       messages: state.messages.slice(-20).reverse(),
       queue: state.queue.slice(-20).map((entry) => ({ ...entry })),
       pendingApprovals: [...pendingApprovals.values()].map((entry) => ({
@@ -494,6 +585,7 @@ export function apply(ctx, rawConfig = {}) {
       agents: state.agents.map((agent) => ({
         id: agent.id,
         name: agent.name,
+        nickname: agent.nickname || '',
         role: agent.role,
         kind: agent.kind,
         status: agent.status,
@@ -503,6 +595,15 @@ export function apply(ctx, rawConfig = {}) {
         lastError: agent.lastError,
       })),
       tasks: state.tasks.slice(-10).reverse(),
+      runs: state.runs.slice(-5).reverse().map((run) => ({
+        id: run.id,
+        goal: run.goal,
+        status: run.status,
+        summary: run.summary || '',
+        taskIds: run.taskIds || [],
+        createdAt: run.createdAt,
+        updatedAt: run.updatedAt,
+      })),
       queueDepth: state.queue.length,
       pendingApprovals: [...pendingApprovals.values()].map((entry) => ({
         id: entry.id,
@@ -539,7 +640,10 @@ export function apply(ctx, rawConfig = {}) {
     if (!agent) return;
     const summary = textOf(info.lastAssistantMessage);
     const patch = { currentTool: null, updatedAt: now() };
-    if (summary) patch.lastSummary = truncate(summary);
+    if (summary) {
+      patch.lastSummary = truncate(summary);
+      patch.lastAssistantFull = String(summary).slice(0, 6000);
+    }
     if (info.stopReason === 'error') {
       patch.status = 'error';
       patch.lastError = 'subagent stopped with error';
@@ -549,6 +653,7 @@ export function apply(ctx, rawConfig = {}) {
     }
     pushActivity(agent, info.stopReason === 'error' ? 'error' : 'system', summary || `子会话结束（${info.stopReason}）`);
     touch(agent, patch);
+    onAgentFinished(agent, info.stopReason === 'error' ? 'error' : 'completed');
   }));
 
   ctx.on('agent/status', (payload) => on(payload, () => {
@@ -583,6 +688,7 @@ export function apply(ctx, rawConfig = {}) {
     const message = truncate(errorText(payload.error), 160);
     pushActivity(agent, 'error', message);
     touch(agent, { status: 'error', lastError: message, currentTool: null });
+    onAgentFinished(agent, 'error');
   }));
 
   ctx.on('session/event', (session, event) => on({ session, event }, () => {
@@ -620,11 +726,13 @@ export function apply(ctx, rawConfig = {}) {
         break;
       }
       case 'assistant/message': {
-        const text = truncate(textOf(data?.message?.content));
+        const rawText = textOf(data?.message?.content).trim();
+        const text = truncate(rawText);
         const source = data?.message?.source || {};
         const patch = {};
         if (text) {
           patch.lastSummary = text;
+          patch.lastAssistantFull = rawText.slice(0, 6000);
           pushActivity(agent, 'assistant', text);
         }
         if (typeof source.model === 'string' && source.model) patch.model = source.model;
@@ -656,12 +764,296 @@ export function apply(ctx, rawConfig = {}) {
         } else if (agent.status !== 'blocked') {
           touch(agent, { status: 'idle', currentTool: null });
         }
+        onAgentFinished(agent, reason === 'error' ? 'error' : 'completed');
         break;
       }
       default:
         break;
     }
   }));
+
+  // ------------------------------------------------------- team run scheduler
+  // Event-driven, dsh-agent-teams-style orchestration: tasks form a DAG, ready
+  // tasks auto-dispatch to idle members, completed dependency outputs are
+  // injected into downstream prompts, and the final report is automatically
+  // summarised by a teammate (or compiled deterministically as fallback).
+
+  function buildRunReport(run) {
+    const lines = [`协作目标：${run.goal}`, '', '任务结果：'];
+    for (const [idx, taskId] of (run.taskIds || []).entries()) {
+      const task = state.tasks.find((t) => t.id === taskId);
+      if (!task) continue;
+      const agent = state.agents.find((a) => a.id === task.agentId);
+      const who = agent ? `${displayName(agent)}（${agent.role}）` : (task.agentName || '成员');
+      const label = task.status === 'completed' ? '已完成'
+        : task.status === 'failed' ? '失败'
+        : task.status === 'skipped' ? '已跳过' : '未完成';
+      lines.push('', `${idx + 1}. ${task.title} — ${who} — ${label}`);
+      if (task.output) lines.push(clip(task.output, 2500));
+      else if (task.error) lines.push(`错误：${task.error}`);
+    }
+    return clip(lines.join('\n'), 12000);
+  }
+
+  function buildTaskPrompt(run, task, agent) {
+    const parts = [];
+    parts.push(`[团队任务 ${task.id}] 协作目标：${run.goal}`);
+    parts.push(`你是 ${displayName(agent)}（${agent.role}）。`);
+    parts.push(`你的任务（${task.title}）：\n${task.description}`);
+    const deps = (task.dependsOn || []).map((id) => state.tasks.find((t) => t.id === id)).filter(Boolean);
+    if (deps.length) {
+      let budget = 12000;
+      const blocks = [];
+      for (const dep of deps) {
+        if (budget <= 0) break;
+        const depAgent = state.agents.find((a) => a.id === dep.agentId);
+        const who = depAgent ? `${displayName(depAgent)} / ${depAgent.role}` : (dep.agentName || '成员');
+        const raw = clip(dep.output || '(无输出)', 2000);
+        const block = `### ${dep.title}（${who}）\n${raw}`;
+        const piece = block.slice(0, budget);
+        budget -= piece.length;
+        blocks.push(piece);
+      }
+      parts.push(`上游已完成结果（自动附带，直接基于它们继续，不要重复向 Boss 索要）：\n${blocks.join('\n\n')}`);
+    }
+    parts.push('执行要求：直接完成上述任务并给出最终结果；需要其他成员配合时，可直接调用 team_send_message（to 填角色或昵称）联系对方。完成后将结果作为本轮最终回复输出，调度器会自动记录并推进下游任务。');
+    return parts.join('\n\n');
+  }
+
+  function buildSummaryPrompt(run, report) {
+    return `[团队协作汇总请求] 协作目标：${run.goal}\n\n以下是团队成员的任务结果汇编：\n${clip(report, 9000)}\n\n请写一份面向用户的中文汇总：先给总体结论，再按成员/任务列出关键产出、证据与风险/未完成项；只基于上面的结果，不要编造。直接输出汇总正文。`;
+  }
+
+  function chooseSummarizer(run) {
+    const members = state.agents.filter((a) => a.teamId === run.teamId && a.kind !== 'boss');
+    if (run.summarizerId) {
+      const explicit = members.find((a) => a.id === run.summarizerId);
+      if (explicit) return explicit;
+    }
+    const available = members.filter((a) => !a.activeTaskId && !['working', 'thinking', 'blocked', 'dispatching'].includes(a.status));
+    const preferred = ['writer', 'analyst', 'editor', 'reviewer', 'researcher', 'engineer', 'tester'];
+    for (const role of preferred) {
+      const match = available.find((a) => String(a.role || '').toLowerCase() === role);
+      if (match) return match;
+    }
+    return available[0] || null;
+  }
+
+  function notifyRunWaiters(run) {
+    const waiters = runWaiters.get(run.id);
+    if (!waiters) return;
+    runWaiters.delete(run.id);
+    for (const waiter of [...waiters]) waiter.resolve(run);
+  }
+
+  function waitForRun(runId, timeoutMs) {
+    const current = state.runs.find((r) => r.id === runId);
+    if (!current || ['completed', 'failed'].includes(current.status)) {
+      return Promise.resolve({ run: current, timedOut: false });
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      const waiter = {
+        resolve: (run) => {
+          if (done) return;
+          done = true;
+          if (timer !== null) clearTimeout(timer);
+          resolve({ run, timedOut: false });
+        },
+      };
+      if (!runWaiters.has(runId)) runWaiters.set(runId, new Set());
+      runWaiters.get(runId).add(waiter);
+      timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        const set = runWaiters.get(runId);
+        if (set) {
+          set.delete(waiter);
+          if (!set.size) runWaiters.delete(runId);
+        }
+        resolve({ run: state.runs.find((r) => r.id === runId) || current, timedOut: true });
+      }, Math.max(1000, Number(timeoutMs) || 300000));
+      if (typeof timer.unref === 'function') timer.unref();
+    });
+  }
+
+  function finalizeRun(run, ok, summary, note, source) {
+    if (!run || ['completed', 'failed'].includes(run.status)) return;
+    run.status = ok ? 'completed' : 'failed';
+    run.summary = clip(summary || '', 8000);
+    run.summarySource = source || 'compiled';
+    if (note) run.note = note;
+    else delete run.note;
+    run.completedAt = now();
+    run.updatedAt = now();
+    const boss = state.agents.find((a) => a.id === run.teamId);
+    if (boss) touch(boss, {});
+    else { state.updatedAt = now(); scheduleSave(); }
+    notifyRunWaiters(run);
+  }
+
+  async function processCompletedRun(run, liveRoot) {
+    if (!run || run.status !== 'running') return;
+    const tasks = (run.taskIds || []).map((id) => state.tasks.find((t) => t.id === id)).filter(Boolean);
+    if (tasks.some((t) => ['pending', 'dispatching', 'running'].includes(t.status))) return;
+    const allCompleted = tasks.length > 0 && tasks.every((t) => t.status === 'completed');
+    if (!allCompleted) {
+      finalizeRun(run, false, buildRunReport(run), '部分任务失败或跳过，已自动汇编结果', 'compiled');
+      return;
+    }
+    const report = buildRunReport(run);
+    if (run.summarize === false) {
+      finalizeRun(run, true, report, null, 'compiled');
+      return;
+    }
+    const summarizer = chooseSummarizer(run);
+    const subagents = ctx.get('subagents');
+    if (!summarizer || !subagents || !liveRoot) {
+      finalizeRun(run, true, report, '没有可用成员生成摘要，已返回任务结果汇编', 'compiled');
+      return;
+    }
+    run.status = 'summarizing';
+    run.summarizerId = summarizer.id;
+    run.report = report;
+    run.updatedAt = now();
+    scheduleSave();
+    const prompt = buildSummaryPrompt(run, report);
+    try {
+      await subagents.sendMessage(liveRoot, summarizer.id, [{ type: 'text', text: prompt }], { signal: AbortSignal.timeout(30000) });
+      summarizer.lastAssistantFull = '';
+      touch(summarizer, { status: 'working', currentTool: null, currentTask: '整理团队协作汇总', lastError: null, celebrateAt: 0 });
+      recordMessage(liveRoot.id, summarizer.id, prompt, 'summary');
+    } catch (error) {
+      finalizeRun(run, true, report, `汇总消息发送失败：${errorText(error)}`, 'compiled');
+    }
+  }
+
+  function onAgentFinished(agent, reason) {
+    if (!agent) return;
+    let changed = false;
+    if (agent.activeTaskId) {
+      const task = state.tasks.find((t) => t.id === agent.activeTaskId && ['running', 'dispatching'].includes(t.status));
+      if (task) {
+        task.output = clip(agent.lastAssistantFull || agent.lastSummary || '', 4000);
+        task.status = reason === 'error' ? 'failed' : 'completed';
+        if (reason === 'error') task.error = agent.lastError || 'agent error';
+        task.completedAt = now();
+        task.updatedAt = now();
+        changed = true;
+      }
+      agent.activeTaskId = null;
+    }
+    const summarizing = state.runs.find((r) => r.teamId === agent.teamId && r.status === 'summarizing' && r.summarizerId === agent.id);
+    if (summarizing) {
+      const output = (agent.lastAssistantFull || agent.lastSummary || '').trim();
+      if (reason === 'error') {
+        finalizeRun(summarizing, true, summarizing.report || buildRunReport(summarizing), '汇总生成失败，已返回任务结果汇编', 'compiled');
+      } else {
+        finalizeRun(summarizing, true, output || summarizing.report || buildRunReport(summarizing), output ? null : '汇总输出为空，已返回任务结果汇编', output ? 'agent' : 'compiled');
+      }
+    }
+    if (changed) scheduleSave();
+    if (changed || summarizing) void kickTeam(agent.teamId);
+  }
+
+  async function kickTeam(bossId) {
+    if (!bossId || kickLocks.has(bossId)) return;
+    const subagents = ctx.get('subagents');
+    const liveRoot = ctx.get('agents')?.get?.(bossId);
+    if (!subagents || !liveRoot) return;
+    kickLocks.add(bossId);
+    try {
+      let progressed = true;
+      while (progressed) {
+        progressed = false;
+        const runs = state.runs.filter((r) => r.teamId === bossId && r.status === 'running');
+        for (const run of runs) {
+          const tasks = (run.taskIds || []).map((id) => state.tasks.find((t) => t.id === id)).filter(Boolean);
+          for (const task of tasks) {
+            if (task.status !== 'pending') continue;
+            const deps = (task.dependsOn || []).map((id) => state.tasks.find((t) => t.id === id));
+            if (deps.some((d) => !d)) {
+              task.status = 'failed';
+              task.error = 'dependency missing';
+              task.updatedAt = now();
+              progressed = true;
+              scheduleSave();
+              continue;
+            }
+            if (deps.some((d) => ['failed', 'skipped'].includes(d.status))) {
+              task.status = 'skipped';
+              task.error = 'dependency failed';
+              task.updatedAt = now();
+              progressed = true;
+              scheduleSave();
+            }
+          }
+        }
+        for (const run of runs) {
+          const tasks = (run.taskIds || []).map((id) => state.tasks.find((t) => t.id === id)).filter(Boolean);
+          for (const task of tasks) {
+            if (task.status !== 'pending') continue;
+            const deps = (task.dependsOn || []).map((id) => state.tasks.find((t) => t.id === id)).filter(Boolean);
+            if (deps.length !== (task.dependsOn || []).length) continue;
+            if (!deps.every((d) => d.status === 'completed')) continue;
+            const agent = state.agents.find((a) => a.id === task.agentId && a.teamId === bossId && a.kind !== 'boss');
+            if (!agent) {
+              task.status = 'failed';
+              task.error = 'assignee missing';
+              task.updatedAt = now();
+              progressed = true;
+              scheduleSave();
+              continue;
+            }
+            if (agent.activeTaskId || ['working', 'thinking', 'blocked', 'dispatching'].includes(agent.status)) continue;
+            task.status = 'dispatching';
+            task.updatedAt = now();
+            scheduleSave();
+            const prompt = buildTaskPrompt(run, task, agent);
+            try {
+              await subagents.sendMessage(liveRoot, agent.id, [{ type: 'text', text: prompt }], { signal: AbortSignal.timeout(30000) });
+              const fresh = state.tasks.find((t) => t.id === task.id);
+              if (!fresh) continue;
+              fresh.status = 'running';
+              fresh.updatedAt = now();
+              agent.activeTaskId = fresh.id;
+              agent.lastAssistantFull = '';
+              touch(agent, { status: 'working', currentTool: null, currentTask: truncate(fresh.title, 120), lastError: null, celebrateAt: 0 });
+              recordMessage(liveRoot.id, agent.id, prompt, 'task');
+              progressed = true;
+            } catch (error) {
+              task.status = 'failed';
+              task.error = errorText(error);
+              task.updatedAt = now();
+              scheduleSave();
+              progressed = true;
+            }
+          }
+        }
+      }
+      for (const run of [...state.runs.filter((r) => r.teamId === bossId && r.status === 'running')]) {
+        const tasks = (run.taskIds || []).map((id) => state.tasks.find((t) => t.id === id)).filter(Boolean);
+        const active = tasks.some((t) => ['pending', 'dispatching', 'running'].includes(t.status));
+        if (!active) await processCompletedRun(run, liveRoot);
+      }
+    } finally {
+      kickLocks.delete(bossId);
+    }
+  }
+
+  async function ensureMemberReference(subagents, root, ref) {
+    let agent = findAgent(ref, root.id);
+    if (agent && agent.kind === 'boss') agent = undefined;
+    if (agent) return agent;
+    const raw = String(ref || '').trim();
+    if (!raw || /^(boss|主管)$/i.test(raw)) return null;
+    await provisionMembers(subagents, root, [{ role: raw.slice(0, 40) }], '');
+    return state.agents.find((a) => a.teamId === root.id && a.kind !== 'boss'
+      && (String(a.role || '').toLowerCase() === raw.toLowerCase()
+        || String(a.name || '').toLowerCase() === raw.toLowerCase()
+        || String(a.nickname || '') === raw));
+  }
 
   // -------------------------------------------------------------------- tools
 
@@ -748,7 +1140,7 @@ export function apply(ctx, rawConfig = {}) {
   // Claim subagent approval requests first (prepend); everything else falls through to DSH.
   ctx.on('approval/request', (req, next) => approvalHandler(req, next), { prepend: true });
 
-  async function spawnMember({ subagents, parent, role, prompt, name, model, signal, rosterManaged }) {
+  async function spawnMember({ subagents, parent, role, prompt, name, model, nickname, signal, rosterManaged }) {
     const cleanRole = String(role || '').trim();
     const cleanPrompt = String(prompt || '').trim();
     if (!cleanRole) throw new Error('role is required');
@@ -759,7 +1151,7 @@ export function apply(ctx, rawConfig = {}) {
       provider,
       label: cleanRole,
       ...(name ? { name } : {}),
-      prompt: [{ type: 'text', text: `你是像素办公室团队的成员，角色：${cleanRole}。\n${cleanPrompt}` }],
+      prompt: [{ type: 'text', text: `你是像素办公室团队的成员，角色：${cleanRole}。\n协作方式：需要其他成员配合时，可直接调用 team_send_message（to 填角色或昵称）联系对方；最终结果直接回复给派活者。\n${cleanPrompt}` }],
       parent: root,
       ...(model ? { agentOptions: { model } } : {}),
       signal,
@@ -779,6 +1171,7 @@ export function apply(ctx, rawConfig = {}) {
       teamId: root.id,
       provider,
       model: model || null,
+      nickname,
     });
     agent.hired = true;
     if (rosterManaged === true) agent.rosterManaged = true;
@@ -805,7 +1198,11 @@ export function apply(ctx, rawConfig = {}) {
       if (!role) continue;
       const key = role.toLowerCase();
       if (skipKey && key === skipKey) continue;
-      if (members().some((a) => String(a.role || '').toLowerCase() === key)) continue;
+      const existing = members().find((a) => String(a.role || '').toLowerCase() === key);
+      if (existing) {
+        if (typeof def.nickname === 'string' && def.nickname.trim()) ensureNickname(existing, def.nickname.trim());
+        continue;
+      }
       let name = typeof def.name === 'string' && def.name.trim() ? def.name.trim() : undefined;
       if (name && members().some((a) => String(a.name || '').toLowerCase() === name.toLowerCase())) name = undefined;
       const prompt = typeof def.prompt === 'string' && def.prompt.trim()
@@ -818,6 +1215,7 @@ export function apply(ctx, rawConfig = {}) {
           role,
           prompt,
           name,
+          nickname: typeof def.nickname === 'string' && def.nickname.trim() ? def.nickname.trim() : undefined,
           model: typeof def.model === 'string' && def.model.trim() ? def.model.trim() : undefined,
           signal: AbortSignal.timeout(30000),
           rosterManaged: !!(opts && opts.rosterManaged),
@@ -901,6 +1299,7 @@ export function apply(ctx, rawConfig = {}) {
         role: { type: 'string', description: 'Role title shown in the office, e.g. Researcher, Analyst, Writer.' },
         prompt: { type: 'string', description: 'First instruction / task for the child.' },
         name: { type: 'string', description: 'Optional model-facing name for the child (must be unique in the tree).' },
+        nickname: { type: 'string', description: 'Optional human-friendly display nickname shown in the office (e.g. 小林). Technical name stays unchanged.' },
         model: { type: 'string', description: 'Optional model id override for the child.' },
       },
       required: ['role', 'prompt'],
@@ -913,6 +1312,7 @@ export function apply(ctx, rawConfig = {}) {
       const role = String(args.role || '').trim();
       if (!role) throw new Error('role is required');
       const childName = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : undefined;
+      const nickname = typeof args.nickname === 'string' && args.nickname.trim() ? args.nickname.trim().slice(0, 24) : undefined;
       const model = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
       const root = rootOf(subagents, parent);
       // First office use of a new Boss: auto-hire the default roster (except the role hired right now).
@@ -923,6 +1323,7 @@ export function apply(ctx, rawConfig = {}) {
         && (String(a.role || '').toLowerCase() === lowerRole
           || (childName && String(a.name || '').toLowerCase() === childName.toLowerCase())));
       if (existing) {
+        if (nickname) ensureNickname(existing, nickname);
         const promptText = String(args.prompt || '').trim();
         if (promptText) {
           await subagents.sendMessage(root, existing.id, [{ type: 'text', text: promptText }], { signal: exec.signal });
@@ -930,18 +1331,19 @@ export function apply(ctx, rawConfig = {}) {
           recordMessage(root.id, existing.id, promptText, 'dispatch');
         }
         return JSON.stringify({
-          ok: true, reused: true, agentId: existing.id, name: existing.name, role: existing.role,
+          ok: true, reused: true, agentId: existing.id, name: existing.name, nickname: existing.nickname, role: existing.role,
           provider: existing.provider, status: existing.status,
         }, null, 2);
       }
       const { agent } = await spawnMember({
-        subagents, parent, role, prompt: args.prompt, name: childName, model, signal: exec.signal,
+        subagents, parent, role, prompt: args.prompt, name: childName, nickname, model, signal: exec.signal,
       });
       return JSON.stringify({
         ok: true,
         reused: false,
         agentId: agent.id,
         name: agent.name,
+        nickname: agent.nickname,
         role: agent.role,
         provider: agent.provider,
         status: agent.status,
@@ -957,7 +1359,7 @@ export function apply(ctx, rawConfig = {}) {
       properties: {
         agentId: { type: 'string', description: 'Target member: agentId, name, or role.' },
         task: { type: 'string', description: 'The task description to send to the member.' },
-        dependsOn: { type: 'array', items: { type: 'string' }, description: 'Optional task ids this task depends on (recorded only).' },
+        dependsOn: { type: 'array', items: { type: 'string' }, description: 'Optional task ids this task depends on (recorded for display; for automatic dependency scheduling use team_run).' },
       },
       required: ['agentId', 'task'],
       additionalProperties: false,
@@ -1015,7 +1417,7 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.effect(() => ctx.tools.register(tool(
     'team_send_message',
-    'Send a message (steer or follow-up) to a pixel-office team member without creating a task record. Works for idle members (starts a turn) and running members (delivered at the next step).',
+    'Send a message (steer or follow-up) to a pixel-office team member without creating a task record. Works from the Boss and from teammates (direct member-to-member messages; the recipient sees your nickname/role as the sender). Idle members start a turn; running members receive it at the next step.',
     {
       type: 'object',
       properties: {
@@ -1044,9 +1446,15 @@ export function apply(ctx, rawConfig = {}) {
           && (String(a.role || '').toLowerCase() === ref.toLowerCase() || String(a.name || '').toLowerCase() === ref.toLowerCase()));
         if (!agent) throw new Error(`unknown team member: ${args.to}`);
       }
-      await subagents.sendMessage(root, agent.id, [{ type: 'text', text: content }], { signal: exec.signal });
+      const senderAgent = parent && parent.id !== root.id
+        ? state.agents.find((a) => a.id === parent.id)
+        : null;
+      const wireContent = senderAgent
+        ? `[来自 ${displayName(senderAgent)}（${senderAgent.role}）的消息]\n${content}`
+        : content;
+      await subagents.sendMessage(root, agent.id, [{ type: 'text', text: wireContent }], { signal: exec.signal });
       if (agent.status === 'idle' || agent.status === 'done') touch(agent, { status: 'working', currentTool: null, lastError: null, celebrateAt: 0 });
-      recordMessage(root.id, agent.id, content, 'message');
+      recordMessage(senderAgent ? senderAgent.id : root.id, agent.id, content, senderAgent ? 'teammate-message' : 'message');
       return JSON.stringify({ ok: true, deliveredTo: agent.id, name: agent.name }, null, 2);
     },
   )));
@@ -1106,7 +1514,7 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.effect(() => ctx.tools.register(tool(
     'team_setup',
-    'Choose and provision the team roster for THIS session/project according to the task type. Call it once at the start of a new project or when the task type changes. preset: knowledge (Researcher / Analyst / Writer) | software (Engineer / Reviewer / Tester) | content (Researcher / Writer / Editor); or omit preset and pass members [{role, name?, prompt?, model?}] for a custom roster. Existing same-role members are reused; missing roles are hired and appear in the office. After setup use team_assign_task / team_send_message to give work.',
+    'Choose and provision the team roster for THIS session/project according to the task type. Call it once at the start of a new project or when the task type changes. preset: knowledge (Researcher / Analyst / Writer) | software (Engineer / Reviewer / Tester) | content (Researcher / Writer / Editor); or omit preset and pass members [{role, name?, nickname?, prompt?, model?}] for a custom roster. Existing same-role members are reused (an explicit nickname updates their display name); missing roles are hired and appear in the office. After setup use team_assign_task / team_send_message to give work.',
     {
       type: 'object',
       properties: {
@@ -1118,6 +1526,7 @@ export function apply(ctx, rawConfig = {}) {
             properties: {
               role: { type: 'string' },
               name: { type: 'string' },
+              nickname: { type: 'string' },
               prompt: { type: 'string' },
               model: { type: 'string' },
             },
@@ -1163,14 +1572,215 @@ export function apply(ctx, rawConfig = {}) {
       touch(boss, {});
       const teamMembers = state.agents
         .filter((a) => a.teamId === boss.id && a.kind !== 'boss')
-        .map((a) => ({ id: a.id, name: a.name, role: a.role, status: a.status }));
+        .map((a) => ({ id: a.id, name: a.name, nickname: a.nickname, role: a.role, status: a.status }));
       return JSON.stringify({ ok: true, preset: label, created, members: teamMembers }, null, 2);
     },
   )));
 
   ctx.effect(() => ctx.tools.register(tool(
+    'team_run',
+    'Run a coordinated multi-agent workflow. Pass a goal and an ordered task list with optional dependsOn ids and assignee (agentId/name/role/nickname; missing role is hired on demand; omitted assignee picks the least-busy member). Ready tasks auto-dispatch to idle members, completed dependency outputs are injected into downstream prompts, and when all tasks finish the Host automatically asks a teammate to write one consolidated summary (or compiles the results if summarizer is unavailable). By default waits for completion and returns the summary; pass wait:false to run in the background and read the result later from team_get_status.',
+    {
+      type: 'object',
+      properties: {
+        goal: { type: 'string', description: 'Overall goal for the team.' },
+        tasks: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: 'Optional local task id used by dependsOn (defaults to T1, T2...).' },
+              title: { type: 'string', description: 'Short task title.' },
+              task: { type: 'string', description: 'What the assignee should do.' },
+              assignee: { type: 'string', description: 'Target member: agentId, name, role or nickname (missing role is hired on demand).' },
+              dependsOn: { type: 'array', items: { type: 'string' }, description: 'Local ids of tasks that must complete first.' },
+            },
+            required: ['task'],
+            additionalProperties: false,
+          },
+        },
+        summarize: { type: 'boolean', description: 'Auto-summarise with a teammate when done (default true). false returns the raw compiled task results.' },
+        summarizer: { type: 'string', description: 'Optional preferred summarizer (agentId/name/role/nickname). Default picks Writer/Analyst/Editor/Reviewer first, then any idle member.' },
+        wait: { type: 'boolean', description: 'Wait for completion and return the summary (default true). false starts in the background.' },
+        timeoutSeconds: { type: 'number', description: 'Max wait in seconds (default 300, max 900).' },
+      },
+      required: ['goal', 'tasks'],
+      additionalProperties: false,
+    },
+    async (args, exec) => {
+      const subagents = requireSubagents();
+      const parent = exec.agent;
+      if (!parent) throw new Error('requires a calling agent (team tools run inside an agent turn)');
+      const root = rootOf(subagents, parent);
+      const boss = ensureBoss(root);
+      await ensureDefaultTeam(subagents, root);
+      const goal = String(args.goal || '').trim();
+      if (!goal) throw new Error('goal is required');
+      const rawDefs = Array.isArray(args.tasks) ? args.tasks.filter((t) => t && typeof t === 'object') : [];
+      if (!rawDefs.length) throw new Error('tasks requires at least one task');
+      if (rawDefs.length > 20) throw new Error('tasks supports at most 20 tasks');
+
+      const localIds = [];
+      const idSet = new Set();
+      for (let i = 0; i < rawDefs.length; i += 1) {
+        const def = rawDefs[i];
+        if (!String(def.task || '').trim()) throw new Error(`tasks[${i}].task is required`);
+        const id = typeof def.id === 'string' && def.id.trim() ? def.id.trim() : `T${i + 1}`;
+        if (idSet.has(id)) throw new Error(`duplicate task id: ${id}`);
+        idSet.add(id);
+        localIds.push(id);
+      }
+      const localIndex = new Map(localIds.map((id, i) => [id, i]));
+      const depsLocal = rawDefs.map((def) => (Array.isArray(def.dependsOn) ? def.dependsOn.map((x) => String(x).trim()).filter(Boolean) : []));
+      for (let i = 0; i < depsLocal.length; i += 1) {
+        for (const dep of depsLocal[i]) {
+          if (!idSet.has(dep)) throw new Error(`task ${localIds[i]} depends on unknown task "${dep}"`);
+        }
+        if (depsLocal[i].includes(localIds[i])) throw new Error(`task ${localIds[i]} cannot depend on itself`);
+      }
+      const visiting = new Set();
+      const visited = new Set();
+      const visit = (id) => {
+        if (visiting.has(id)) throw new Error(`task dependency cycle includes "${id}"`);
+        if (visited.has(id)) return;
+        visiting.add(id);
+        for (const dep of depsLocal[localIndex.get(id)]) visit(dep);
+        visiting.delete(id);
+        visited.add(id);
+      };
+      for (const id of localIds) visit(id);
+
+      const liveRoot = ctx.get('agents')?.get?.(root.id);
+      if (!liveRoot) throw new Error('Boss session is not live; open the session before starting team_run');
+
+      const loadCounts = new Map();
+      const resolvedAgents = [];
+      for (let i = 0; i < rawDefs.length; i += 1) {
+        const def = rawDefs[i];
+        let agent = null;
+        if (typeof def.assignee === 'string' && def.assignee.trim()) {
+          agent = await ensureMemberReference(subagents, root, def.assignee.trim());
+        } else {
+          const members = state.agents.filter((a) => a.teamId === root.id && a.kind !== 'boss');
+          if (members.length) {
+            members.sort((a, b) => (loadCounts.get(a.id) || 0) - (loadCounts.get(b.id) || 0) || String(a.id).localeCompare(String(b.id)));
+            agent = members[0];
+          }
+        }
+        if (!agent) throw new Error(`cannot assign task ${localIds[i]}: no matching member for "${def.assignee || '(auto)'}"`);
+        loadCounts.set(agent.id, (loadCounts.get(agent.id) || 0) + 1);
+        resolvedAgents.push(agent);
+      }
+
+      let summaryPreferenceId = null;
+      if (typeof args.summarizer === 'string' && args.summarizer.trim()) {
+        const chosen = await ensureMemberReference(subagents, root, args.summarizer.trim());
+        if (!chosen) throw new Error(`cannot resolve summarizer: ${args.summarizer}`);
+        summaryPreferenceId = chosen.id;
+      }
+
+      let runId = `run${now().toString(36)}-${state.runs.length + 1}`;
+      while (state.runs.some((r) => r.id === runId)) runId += 'x';
+      const localToTaskId = new Map();
+      let taskSeq = state.tasks.length + 1;
+      const base = now().toString(36);
+      for (const localId of localIds) {
+        let taskId;
+        do { taskId = `t${base}-${taskSeq++}`; } while (state.tasks.some((t) => t.id === taskId) || localToTaskId.has(taskId));
+        localToTaskId.set(localId, taskId);
+      }
+      const createdTaskIds = [];
+      for (let i = 0; i < rawDefs.length; i += 1) {
+        const def = rawDefs[i];
+        const agent = resolvedAgents[i];
+        const taskId = localToTaskId.get(localIds[i]);
+        state.tasks.push({
+          id: taskId,
+          runId,
+          title: truncate(String(def.title || def.task).trim(), 120),
+          description: clip(String(def.task).trim(), 4000),
+          agentId: agent.id,
+          agentName: agent.name,
+          agentRole: agent.role,
+          status: 'pending',
+          dependsOn: depsLocal[i].map((dep) => localToTaskId.get(dep)),
+          output: '',
+          error: null,
+          createdAt: now(),
+          updatedAt: now(),
+        });
+        createdTaskIds.push(taskId);
+      }
+      const run = {
+        id: runId,
+        teamId: root.id,
+        goal: clip(goal, 600),
+        taskIds: createdTaskIds,
+        status: 'running',
+        summarize: args.summarize !== false,
+        summarizerId: summaryPreferenceId,
+        summary: '',
+        report: '',
+        createdAt: now(),
+        updatedAt: now(),
+      };
+      state.runs.push(run);
+      if (state.runs.length > MAX_RUNS) state.runs = state.runs.slice(-MAX_RUNS);
+      if (state.tasks.length > MAX_TASKS) state.tasks = state.tasks.slice(-MAX_TASKS);
+      touch(boss, {});
+
+      const wantsWait = args.wait !== false;
+      const timeoutSeconds = Number.isFinite(Number(args.timeoutSeconds)) ? Number(args.timeoutSeconds) : 300;
+      const timeoutMs = Math.max(1000, Math.min(900000, timeoutSeconds * 1000));
+      const waiter = wantsWait ? waitForRun(runId, timeoutMs) : null;
+      await kickTeam(root.id);
+      if (!wantsWait) {
+        return JSON.stringify({
+          ok: true,
+          runId,
+          status: run.status,
+          dispatched: true,
+          message: '后台自动协作已启动；完成后可用 team_get_status 查看 summary',
+          tasks: createdTaskIds.map((taskId) => {
+            const t = state.tasks.find((x) => x.id === taskId);
+            return t ? { id: t.id, title: t.title, assignee: displayName(state.agents.find((a) => a.id === t.agentId)), role: t.agentRole, status: t.status, dependsOn: t.dependsOn } : null;
+          }).filter(Boolean),
+        }, null, 2);
+      }
+      const waited = await waiter;
+      const finalRun = state.runs.find((r) => r.id === runId) || waited.run;
+      return JSON.stringify({
+        ok: finalRun.status === 'completed',
+        runId: finalRun.id,
+        status: finalRun.status,
+        timedOut: !!waited.timedOut,
+        goal: finalRun.goal,
+        summary: finalRun.summary || '',
+        summarySource: finalRun.summarySource || '',
+        note: finalRun.note || undefined,
+        tasks: (finalRun.taskIds || []).map((taskId) => {
+          const t = state.tasks.find((x) => x.id === taskId);
+          if (!t) return null;
+          const a = state.agents.find((x) => x.id === t.agentId);
+          return {
+            id: t.id,
+            title: t.title,
+            assignee: a ? displayName(a) : t.agentName,
+            role: a ? a.role : t.agentRole,
+            status: t.status,
+            output: clip(t.output || '', 800),
+            error: t.error || undefined,
+          };
+        }).filter(Boolean),
+      }, null, 2);
+    },
+  )));
+
+  ctx.effect(() => ctx.tools.register(tool(
     'team_get_status',
-    'Read the pixel-office team status: every tracked member with status (working/idle/blocked/error), current tool, current task and last summary, plus recent tasks. Read-only. On first use for a new Boss it also provisions the default team roster.',
+    'Read the pixel-office team status: every tracked member with status (working/idle/blocked/error), current tool, current task and last summary, plus recent tasks and auto collaboration runs (including the consolidated summary). On first use for a new Boss it also provisions the default team roster and resumes pending scheduler work.',
     { type: 'object', properties: {}, additionalProperties: false },
     async (_args, exec) => {
       const parent = exec.agent;
@@ -1179,6 +1789,7 @@ export function apply(ctx, rawConfig = {}) {
         const root = rootOf(subagents, parent);
         ensureBoss(root);
         await ensureDefaultTeam(subagents, root);
+        await kickTeam(root.id);
       }
       return JSON.stringify(buildToolStatus(), null, 2);
     },
@@ -1222,7 +1833,9 @@ export function apply(ctx, rawConfig = {}) {
       const pool = (typeof cmd.teamId === 'string' && cmd.teamId.trim())
         ? state.agents.filter((agent) => agent.teamId === cmd.teamId.trim())
         : state.agents;
-      return pool.find((agent) => agent.id === ref) || pool.find((agent) => agent.name === ref);
+      return pool.find((agent) => agent.id === ref)
+        || pool.find((agent) => agent.name === ref)
+        || pool.find((agent) => agent.nickname === ref);
     };
 
     if (action === 'ensureTeam') {
@@ -1283,14 +1896,16 @@ export function apply(ctx, rawConfig = {}) {
           && (String(a.role || '').toLowerCase() === lowerRole
             || (typeof cmd.name === 'string' && cmd.name.trim() && String(a.name || '').toLowerCase() === cmd.name.trim().toLowerCase())));
         if (existing) {
+          if (typeof cmd.nickname === 'string' && cmd.nickname.trim()) ensureNickname(existing, cmd.nickname.trim().slice(0, 24));
           await subagents.sendMessage(root, existing.id, [{ type: 'text', text: promptText }], { signal: AbortSignal.timeout(15000) });
           touch(existing, { status: 'working', currentTool: null, lastError: null, celebrateAt: 0 });
           recordMessage(root.id, existing.id, promptText, 'dispatch');
-          return { status: 200, body: { ok: true, reused: true, agentId: existing.id, name: existing.name, role: existing.role } };
+          return { status: 200, body: { ok: true, reused: true, agentId: existing.id, name: existing.name, nickname: existing.nickname, role: existing.role } };
         }
         const name = typeof cmd.name === 'string' && cmd.name.trim() ? cmd.name.trim() : undefined;
-        const { agent } = await spawnMember({ subagents, parent: root, role, prompt: promptText, name, signal: AbortSignal.timeout(30000) });
-        return { status: 200, body: { ok: true, reused: false, agentId: agent.id, name: agent.name, role: agent.role } };
+        const nickname = typeof cmd.nickname === 'string' && cmd.nickname.trim() ? cmd.nickname.trim().slice(0, 24) : undefined;
+        const { agent } = await spawnMember({ subagents, parent: root, role, prompt: promptText, name, nickname, signal: AbortSignal.timeout(30000) });
+        return { status: 200, body: { ok: true, reused: false, agentId: agent.id, name: agent.name, nickname: agent.nickname, role: agent.role } };
       } catch (error) {
         return { status: 502, body: { ok: false, error: errorText(error) } };
       }
@@ -1380,6 +1995,28 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     return { status: 400, body: { ok: false, error: 'unknown-action' } };
+  }
+
+  // Default Boss delegation rule: a system-prompt section (not a visible chat
+  // message), evaluated per assembly and limited to root (Boss) sessions.
+  const registerDelegationRule = (promptCtx) => {
+    const sp = promptCtx.systemPrompt;
+    if (!sp || typeof sp.section !== 'function') return undefined;
+    if (!delegationRuleEnabled) return undefined;
+    return sp.section({
+      name: 'plugin:dsh-pixel-office:delegation-rule',
+      order: 610,
+      text: (context) => delegationRuleText(context?.session),
+    });
+  };
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['systemPrompt'], registerDelegationRule);
+  } else if (ctx.systemPrompt && typeof ctx.systemPrompt.section === 'function') {
+    ctx.effect(() => ctx.systemPrompt.section({
+      name: 'plugin:dsh-pixel-office:delegation-rule',
+      order: 610,
+      text: (context) => delegationRuleText(context?.session),
+    }));
   }
 
   ctx.effect(() => ctx.webServer.register({

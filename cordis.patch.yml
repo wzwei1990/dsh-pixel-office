@@ -20,6 +20,11 @@
         #   software:       force Engineer / Reviewer / Tester
         #   content:        force Researcher / Writer / Editor
         #   none:           no config-fixed auto-provisioning (team_setup still works)
-        # Explicit defaultMembers: [{ role, name?, prompt?, model? }] overrides teamPreset;
+        # Explicit defaultMembers: [{ role, name?, nickname?, prompt?, model? }] overrides teamPreset;
         # defaultMembers: [] disables config-fixed auto-hiring.
         teamPreset: auto
+        # Default Boss delegation rule: injected as a system-prompt section for
+        # root (Boss) sessions only, telling the Boss to use team_run for
+        # multi-step tasks instead of doing everything itself. Set false to turn
+        # the rule off.
+        delegationRule: true

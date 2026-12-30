@@ -121,6 +121,11 @@ assert.deepEqual(h1.calls.startActivation.map((s) => s.label), ['Researcher', 'A
 let view = await h1.getView();
 assert.equal(view.teams.find((t) => t.id === 'session-a').memberCount, 3);
 assert.ok(view.agents.filter((a) => a.teamId === 'session-a' && a.kind !== 'boss').every((a) => a.hired === true && a.rosterManaged === true));
+const nickOfA = (role) => view.agents.find((a) => a.teamId === 'session-a' && a.role === role).nickname;
+assert.equal(nickOfA('Researcher'), '林溪');
+assert.equal(nickOfA('Analyst'), '周衡');
+assert.equal(nickOfA('Writer'), '苏禾');
+assert.equal(view.agents.find((a) => a.teamId === 'session-a' && a.kind === 'boss').nickname, '明远');
 r = await h1.command({ action: 'ensureTeam', teamId: 'session-a' });
 assert.equal(r.json.created.length, 0);
 assert.equal(h1.calls.startActivation.length, 3);
@@ -137,6 +142,9 @@ const teamA = view.teams.find((t) => t.id === 'session-a');
 assert.equal(teamA.title, '开始项目');
 assert.equal(teamA.workspace, 'proj-a');
 assert.equal(teamA.memberCount, 3);
+assert.equal(view.agents.find((a) => a.teamId === 'session-a' && a.role === 'Engineer').nickname, '陆川');
+assert.equal(view.agents.find((a) => a.teamId === 'session-a' && a.role === 'Reviewer').nickname, '顾言');
+assert.equal(view.agents.find((a) => a.teamId === 'session-a' && a.role === 'Tester').nickname, '沈星');
 
 // 3. Calling team_setup again with the same preset creates nothing.
 setup = await runTool(h1, 'team_setup', { preset: 'software' }, execA);
@@ -145,12 +153,14 @@ assert.equal(h1.calls.startActivation.length, 6);
 
 // 4. team_spawn_agent on an existing role reuses the member; a new role is hired manually.
 const engineerId = (await h1.getView()).agents.find((a) => a.teamId === 'session-a' && a.role === 'Engineer').id;
-const reuse = await runTool(h1, 'team_spawn_agent', { role: 'Engineer', prompt: '继续开发' }, execA);
+const reuse = await runTool(h1, 'team_spawn_agent', { role: 'Engineer', prompt: '继续开发', nickname: '小川' }, execA);
 assert.equal(reuse.reused, true);
 assert.equal(reuse.agentId, engineerId);
+assert.equal(reuse.nickname, '小川');
 assert.equal(h1.calls.startActivation.length, 6);
 assert.equal(h1.calls.sendMessage.length, 1);
 assert.equal(h1.calls.sendMessage[0].targetId, engineerId);
+assert.equal((await h1.getView()).agents.find((a) => a.id === engineerId).nickname, '小川');
 const researcher = await runTool(h1, 'team_spawn_agent', { role: 'Researcher', prompt: '先调研' }, execA);
 assert.equal(researcher.reused, false);
 assert.equal(h1.calls.startActivation.length, 7);
@@ -187,9 +197,10 @@ assert.equal(setup.created.length, 1);
 assert.deepEqual(rolesOf(await h1.getView(), 'session-a'), ['Designer', 'Editor', 'Researcher', 'Writer']);
 
 // 8. Custom roster via team_setup.members replaces managed Editor, hires Legal, keeps manual hires.
-const setupCustom = await runTool(h1, 'team_setup', { members: [{ role: 'Legal', name: 'legal' }] }, execA);
+const setupCustom = await runTool(h1, 'team_setup', { members: [{ role: 'Legal', name: 'legal', nickname: '老法' }] }, execA);
 assert.equal(setupCustom.created.length, 1);
 assert.deepEqual(rolesOf(await h1.getView(), 'session-a'), ['Designer', 'Legal', 'Researcher', 'Writer']);
+assert.equal((await h1.getView()).agents.find((a) => a.teamId === 'session-a' && a.role === 'Legal').nickname, '老法');
 
 // 9. Non-root / internal background sessions are rejected by ensureTeam.
 h1.addRoot('sub-session', { parentSession: 'session-a', cwd: 'E:/proj-a' });

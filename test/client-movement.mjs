@@ -211,4 +211,40 @@ assert.ok(mv.findPath(mv.CAFE_SPOTS[0], mv.BOSS_SEAT), 'kitchen connected to bos
   assert.ok(anim.pos.has('b'));
 }
 
+// ---- 8. fixed workstation bank: 14 non-overlapping desks ----
+assert.equal(mv.STATIONS.length, 14);
+{
+  const rects = mv.STATIONS.map((st) => ({ x: st.x - 3, y: st.y - 32, w: 110, h: 78 }));
+  for (let i = 0; i < rects.length; i += 1) {
+    for (let j = i + 1; j < rects.length; j += 1) {
+      const a = rects[i], b = rects[j];
+      const overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+      assert.equal(overlap, false, `desks ${i} and ${j} do not overlap`);
+    }
+  }
+}
+
+// ---- 9. Boss stays at the desk while working, but joins the idle loop and returns ----
+{
+  const agents = [makeAgent('boss-1', 'idle', { kind: 'boss', role: '主管', teamId: 'boss-1' })];
+  const anim = makeAnim(31);
+  let maxDisp = 0;
+  for (let t = 0; t <= 15000; t += 100) {
+    step(anim, agents);
+    const sim = anim.ai.get('boss-1');
+    if (t === 0) { sim.cafeWant = false; sim.cafeTaken = true; }
+    const p = anim.pos.get('boss-1');
+    assert.ok(mv.isWalkable(p.x, p.y), 'boss idle position stays walkable');
+    maxDisp = Math.max(maxDisp, Math.hypot(p.x - mv.BOSS_SEAT.x, p.y - mv.BOSS_SEAT.y));
+  }
+  assert.ok(maxDisp > 12, `idle Boss leaves his desk for a walk (${maxDisp.toFixed(1)}px)`);
+  agents[0].status = 'working';
+  agents[0].currentTool = 'ops_bash';
+  for (let t = 0; t <= 30000; t += 100) step(anim, agents);
+  assert.ok(near(anim.pos.get('boss-1'), mv.BOSS_SEAT, 0.6), 'working Boss returns to and holds the boss desk');
+  assert.equal(anim.ai.get('boss-1').phase, null, 'working Boss exits idle loop');
+  for (let t = 0; t <= 20000; t += 100) step(anim, agents);
+  assert.ok(near(anim.pos.get('boss-1'), mv.BOSS_SEAT, 0.6), 'working Boss stays put');
+}
+
 console.log('pixel-office client movement smoke: all assertions passed');

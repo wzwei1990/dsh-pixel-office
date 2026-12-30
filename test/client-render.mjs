@@ -16,7 +16,7 @@ const view = {
   agents: [
     { id: 'root-1', name: 'Boss', role: '主管', kind: 'boss', teamId: 'root-1', status: 'working', currentTool: 'team_spawn_agent', currentTask: null, lastSummary: '', lastError: null, memory: [] },
     {
-      id: 'child-1', name: 'researcher', role: 'Researcher', kind: 'subagent', teamId: 'root-1', status: 'working', currentTool: 'web_search',
+      id: 'child-1', name: 'researcher', nickname: '林溪', role: 'Researcher', kind: 'subagent', teamId: 'root-1', status: 'working', currentTool: 'web_search',
       currentTask: '调研 DSH 槽位', lastSummary: '已完成第一轮调研', lastError: null, model: 'deepseek-chat',
       contextTokens: 12000, contextWindow: 100000,
       tokensIn: 3200, tokensOut: 400, toolCalls: 3,
@@ -44,10 +44,19 @@ view.tasks = [
   { id: 't1', title: '调研任务', agentId: 'child-1', agentName: 'researcher', status: 'running', dependsOn: ['t0'] },
   { id: 't0', title: '前置任务', agentId: 'root-1', agentName: 'Boss', status: 'running', dependsOn: [] },
 ];
+view.runs = [
+  { id: 'run-1', teamId: 'root-1', goal: '调研并写报告', status: 'completed', summary: '自动汇总：林溪完成调研，苏禾完成成稿。', createdAt: Date.now(), updatedAt: Date.now() },
+];
 
 function makeContext2d() {
+  let deskTops = 0;
   const target = {
     measureText: (text) => ({ width: String(text).length * 5 }),
+    fillRect(x, y, w, h) {
+      if (w === 110 && h === 36) deskTops += 1;
+    },
+    __deskTops: () => deskTops,
+    __resetDeskTops: () => { deskTops = 0; },
   };
   return new Proxy(target, {
     get(obj, prop) {
@@ -61,9 +70,10 @@ function makeContext2d() {
 function makeSandbox() {
   const sandbox = {};
   let rafCb = null;
+  const fakeCtx = makeContext2d();
   const fakeCanvas = {
     width: 520, height: 300,
-    getContext: () => makeContext2d(),
+    getContext: () => fakeCtx,
   };
   const refs = [];
   let hookIndex = 0;
@@ -205,7 +215,9 @@ let tree = render(new Map([[0, view]]));
 assert.equal(tree.type, 'div');
 assert.equal(tree.props.className, 'po-panel-root');
 // run animation frame -> drawOffice over all agents, hit boxes recorded
+sandbox.__fakeCanvas.getContext('2d').__resetDeskTops();
 sandbox.__runRaf();
+assert.equal(sandbox.__fakeCanvas.getContext('2d').__deskTops(), 14, 'all 14 fixed workstations are drawn even with 3 members');
 const flat = JSON.stringify(strip(tree));
 assert.ok(flat.includes('po-canvas'));
 assert.ok(flat.includes('PIXEL OFFICE'), 'title text present');
@@ -216,6 +228,8 @@ const text = JSON.stringify(strip(tree));
 assert.ok(text.includes('po-card'), 'card rendered');
 assert.ok(text.includes('Search'), 'current tool label shown');
 assert.ok(text.includes('已完成第一轮调研'), 'last summary shown');
+assert.ok(text.includes('林溪'), 'nickname shown on the member card');
+assert.ok(text.includes('Researcher'), 'role remains visible under the nickname');
 assert.ok(text.includes('指挥中心') || text.includes('COMMAND CENTER'), 'command center rendered');
 assert.ok(text.includes('活动') && text.includes('终端') && text.includes('任务') && text.includes('记忆'), 'tabs rendered');
 assert.ok(text.includes('打开会话'), 'open session button');
@@ -244,6 +258,7 @@ const tasksText = JSON.stringify(strip(tree));
 assert.ok(tasksText.includes('前置任务'), 'tasks listed');
 assert.ok(tasksText.includes('依赖'), 'dependency shown');
 assert.ok(tasksText.includes('排队消息示例') && tasksText.includes('排队中'), 'queue entries shown');
+assert.ok(tasksText.includes('团队协作汇总') && tasksText.includes('自动汇总：林溪完成调研，苏禾完成成稿。'), 'auto team run summary shown');
 
 // Render 5: back button returns to the conversation
 tree = render(new Map([[0, view], [2, 'child-1']]));
