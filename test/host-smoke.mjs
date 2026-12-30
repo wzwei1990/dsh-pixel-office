@@ -25,6 +25,10 @@ let route = null;
 const rootAgent = {
   id: 'root-session',
   followup(message) { calls.followup.push(message); },
+  session: {
+    header: { cwd: 'E:/work/proj-a' },
+    ownEvents: () => [{ type: 'user/message', data: { content: [{ type: 'text', text: '帮我调研像素 UI' }] } }],
+  },
 };
 const liveAgents = new Map([[rootAgent.id, rootAgent]]);
 const calls = {
@@ -125,10 +129,11 @@ async function getView() {
   return JSON.parse(r.body);
 }
 
-apply(ctx, { stateFile, mnemonDataDir: mnemonDir });
+// defaultMembers: [] keeps this harness deterministic; auto-provisioning is covered by test/auto-team-smoke.mjs
+apply(ctx, { stateFile, mnemonDataDir: mnemonDir, defaultMembers: [] });
 
 // 1. tools registered
-for (const name of ['team_spawn_agent', 'team_assign_task', 'team_send_message', 'team_interrupt', 'team_get_status']) {
+for (const name of ['team_spawn_agent', 'team_assign_task', 'team_send_message', 'team_interrupt', 'team_remove_agent', 'team_setup', 'team_get_status']) {
   assert.ok(tools.has(name), `tool ${name} registered`);
 }
 
@@ -298,13 +303,38 @@ assert.equal(res.status, 400);
 res = await callRoute({
   method: 'POST', url: '/pixel-office/command',
   headers: { 'content-type': 'application/json', 'x-pixel-office': '1' },
-  body: JSON.stringify({ action: 'spawn', role: 'Writer', prompt: '整理调研结论', name: 'writer' }),
+  body: JSON.stringify({ action: 'spawn', teamId: 'root-session', role: 'Writer', prompt: '整理调研结论', name: 'writer' }),
 });
 assert.equal(res.status, 200);
 const spawnedFromUi = JSON.parse(res.body);
 assert.equal(spawnedFromUi.ok, true);
 assert.equal(spawnedFromUi.role, 'Writer');
 assert.equal(calls.startActivation.length, 2);
+view = await getView();
+assert.equal(view.teams.length, 1);
+assert.equal(view.teams[0].id, 'root-session');
+assert.equal(view.teams[0].bossId, 'root-session');
+assert.equal(view.teams[0].title, '帮我调研像素 UI');
+assert.equal(view.teams[0].workspace, 'proj-a');
+assert.ok(view.teams[0].memberCount >= 2);
+// spawn bound to a team whose Boss session is not live is rejected instead of using another team's Boss
+res = await callRoute({
+  method: 'POST', url: '/pixel-office/command',
+  headers: { 'content-type': 'application/json', 'x-pixel-office': '1' },
+  body: JSON.stringify({ action: 'spawn', teamId: 'missing-boss', role: 'Writer' }),
+});
+assert.equal(res.status, 409);
+assert.equal(JSON.parse(res.body).error, 'team-not-live');
+
+// command: remove from the overlay (fire member; DSH session log is not touched by this plugin)
+res = await callRoute({
+  method: 'POST', url: '/pixel-office/command',
+  headers: { 'content-type': 'application/json', 'x-pixel-office': '1' },
+  body: JSON.stringify({ action: 'remove', teamId: 'root-session', agentId: spawnedFromUi.agentId }),
+});
+assert.equal(res.status, 200);
+view = await getView();
+assert.ok(!view.agents.some((a) => a.id === spawnedFromUi.agentId), 'removed member leaves the roster');
 
 // 7. subagent/end marks completion + celebrate
 emit('subagent/end', { id: 'child-session-1', stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: '调研完成' }] });
@@ -319,10 +349,20 @@ emit('agent/error', { agent: { id: 'child-session-1' }, error: new Error('boom')
 view = JSON.parse((await callRoute({ method: 'GET', url: '/pixel-office/state' })).body);
 assert.equal(view.agents.find((a) => a.id === 'child-session-1').status, 'error');
 
-// 9. spawn via builtin-style subagent/start event is tracked too
+// 9. builtin/one-shot subagent/start events do NOT add temporary subagents to the roster
 emit('subagent/start', { id: 'builtin-child', parentSessionId: 'root-session', provider: 'spawn', local: true });
 view = JSON.parse((await callRoute({ method: 'GET', url: '/pixel-office/state' })).body);
-assert.ok(view.agents.some((a) => a.id === 'builtin-child' && a.teamId === 'root-session'));
+assert.ok(!view.agents.some((a) => a.id === 'builtin-child'), 'temporary subagent is not a team member');
+
+// 10. explicit hire can be removed from the roster by the Boss (fire)
+const hired = JSON.parse(await tools.get('team_spawn_agent').execute({ role: 'Temp', prompt: '临时帮手' }, exec));
+assert.equal(hired.ok, true);
+view = await getView();
+assert.ok(view.agents.some((a) => a.id === hired.agentId && a.hired === true));
+const removed = JSON.parse(await tools.get('team_remove_agent').execute({ agentId: hired.agentId }, exec));
+assert.equal(removed.ok, true);
+view = await getView();
+assert.ok(!view.agents.some((a) => a.id === hired.agentId), 'removed member leaves the roster');
 
 // wait for debounced save, then confirm state file written
 await new Promise((r) => setTimeout(r, 900));

@@ -8,7 +8,18 @@
         #                (MNEMON_DATA_DIR env, then the profile's cordis.patch.yml dataDir)
         stateFile: ''
         mnemonDataDir: ''
-        # Subagent approvals are claimed for the overlay; undecided requests are
+        # Subagent approvals are claimed by the office panel; undecided requests are
         # handed to DSH's native approval UI after approvalWaitMs.
         approvalViaOverlay: true
         approvalWaitMs: 90000
+        # Team roster policy.
+        #   auto (default): the Boss model picks the roster per task via the team_setup
+        #                   tool (knowledge / software / content / custom members), or by
+        #                   assigning work to a role that does not exist yet (hired on demand).
+        #   knowledge:      force Researcher / Analyst / Writer for every new Boss session
+        #   software:       force Engineer / Reviewer / Tester
+        #   content:        force Researcher / Writer / Editor
+        #   none:           no config-fixed auto-provisioning (team_setup still works)
+        # Explicit defaultMembers: [{ role, name?, prompt?, model? }] overrides teamPreset;
+        # defaultMembers: [] disables config-fixed auto-hiring.
+        teamPreset: auto

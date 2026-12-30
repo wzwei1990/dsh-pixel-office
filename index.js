@@ -28,6 +28,38 @@ export function apply(ctx, rawConfig = {}) {
   const config = rawConfig && typeof rawConfig === 'object' ? rawConfig : {};
   const provider = typeof config.provider === 'string' && config.provider.trim() ? config.provider.trim() : 'spawn';
   const stateFile = resolveStateFile(config);
+  const DEFAULT_TEAM = [
+    { role: 'Researcher', name: 'researcher', prompt: '你是团队的研究员（Researcher）：负责调研、检索资料并给出带依据的结论。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+    { role: 'Analyst', name: 'analyst', prompt: '你是团队的分析员（Analyst）：负责数据与逻辑分析并输出结论。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+    { role: 'Writer', name: 'writer', prompt: '你是团队的写作者（Writer）：负责把结论整理成清晰成稿。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+  ];
+  const TEAM_PRESETS = {
+    knowledge: DEFAULT_TEAM,
+    software: [
+      { role: 'Engineer', name: 'engineer', prompt: '你是团队的工程师（Engineer）：负责实现代码、运行命令并验证改动。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+      { role: 'Reviewer', name: 'reviewer', prompt: '你是团队的评审（Reviewer）：负责审查代码/方案的正确性、风险与边界。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+      { role: 'Tester', name: 'tester', prompt: '你是团队的测试（Tester）：负责设计并执行验证用例、复现与回归检查。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+    ],
+    content: [
+      { role: 'Researcher', name: 'researcher', prompt: '你是团队的调研员（Researcher）：负责搜集素材与事实依据。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+      { role: 'Writer', name: 'writer', prompt: '你是团队的写作者（Writer）：负责把素材整理成清晰成稿。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+      { role: 'Editor', name: 'editor', prompt: '你是团队的编辑（Editor）：负责校对、统一风格与事实核查。先简短说明你已就位并待命，等待 Boss 派发具体任务。' },
+    ],
+  };
+  /**
+   * Config-fixed roster: explicit `defaultMembers` array or a fixed `teamPreset`
+   * (knowledge | software | content). Returns null for the default "auto" mode,
+   * where the Boss model chooses the roster per task via the team_setup tool
+   * (or simply assigns work to a role and the member is hired on demand).
+   */
+  function fixedDefaultMembers() {
+    if (Array.isArray(config.defaultMembers)) return config.defaultMembers.filter((m) => m && typeof m === 'object');
+    const preset = typeof config.teamPreset === 'string' ? config.teamPreset.trim().toLowerCase() : 'auto';
+    if (preset === 'knowledge' || preset === 'software' || preset === 'content') return TEAM_PRESETS[preset];
+    return null;
+  }
+  /** bossId -> in-flight seeding promise */
+  const seedingTeams = new Map();
 
   /** @type {{version:number, updatedAt:number, agents:any[], tasks:any[], messages:any[], queue:any[]}} */
   let state = createEmptyState();
@@ -68,11 +100,13 @@ export function apply(ctx, rawConfig = {}) {
         tokensOut: 0,
         toolCalls: 0,
         ...a,
+        hired: a.hired === true,
+        autoTeamSeeded: a.autoTeamSeeded === true,
         status: a.status === 'blocked' || a.status === 'error' || a.status === 'done' ? a.status : 'idle',
         currentTool: null,
         celebrateAt: 0,
         updatedAt: Date.now(),
-      })) : [];
+      })).filter((a) => a.kind === 'boss' || a.hired === true) : [];
       next.tasks = Array.isArray(parsed.tasks) ? parsed.tasks.slice(-MAX_TASKS) : [];
       next.messages = Array.isArray(parsed.messages) ? parsed.messages.slice(-MAX_MESSAGES) : [];
       next.queue = Array.isArray(parsed.queue) ? parsed.queue.slice(-MAX_MESSAGES) : [];
@@ -133,6 +167,10 @@ export function apply(ctx, rawConfig = {}) {
         lastSummary: '',
         lastError: null,
         celebrateAt: 0,
+        teamTitle: '',
+        workspaceName: '',
+        hired: false,
+        autoTeamSeeded: false,
         activity: [],
         contextTokens: null,
         contextWindow: null,
@@ -157,23 +195,59 @@ export function apply(ctx, rawConfig = {}) {
       if (typeof agent.tokensIn !== 'number') agent.tokensIn = 0;
       if (typeof agent.tokensOut !== 'number') agent.tokensOut = 0;
       if (typeof agent.toolCalls !== 'number') agent.toolCalls = 0;
+      if (typeof agent.teamTitle !== 'string') agent.teamTitle = '';
+      if (typeof agent.workspaceName !== 'string') agent.workspaceName = '';
+      if (fields.hired === true) agent.hired = true;
+      if (typeof agent.hired !== 'boolean') agent.hired = false;
+      if (typeof agent.autoTeamSeeded !== 'boolean') agent.autoTeamSeeded = false;
     }
     scheduleSave();
     return agent;
   }
 
+  function titleOfSession(session) {
+    try {
+      const events = typeof session?.ownEvents === 'function'
+        ? session.ownEvents()
+        : (typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : []);
+      for (const ev of events) {
+        if (ev && ev.type === 'user/message') {
+          const text = truncate(textOf(ev.data?.content), 24);
+          if (text) return text;
+        }
+      }
+    } catch {}
+    return '';
+  }
+
   function ensureBoss(agentOrId) {
     const id = typeof agentOrId === 'string' ? agentOrId : agentOrId?.id;
     if (!id) return undefined;
-    const existing = state.agents.find((item) => item.id === id);
-    if (existing) {
-      if (existing.kind !== 'boss') {
-        existing.kind = 'boss';
-        existing.role = existing.role && existing.role !== 'Agent' ? existing.role : '主管';
+    let boss = state.agents.find((item) => item.id === id);
+    if (boss) {
+      if (boss.kind !== 'boss') {
+        boss.kind = 'boss';
+        boss.role = boss.role && boss.role !== 'Agent' ? boss.role : '主管';
       }
-      return existing;
+    } else {
+      boss = ensureAgent({ id, name: 'Boss', role: '主管', kind: 'boss', parentId: null, teamId: id });
+      boss.teamTitle = '';
     }
-    return ensureAgent({ id, name: 'Boss', role: '主管', kind: 'boss', parentId: null, teamId: id });
+    // Distinguish teams of multiple sessions: remember the Boss session's first user message and workspace folder.
+    if (!boss.teamTitle || !boss.workspaceName) {
+      let liveAgent = agentOrId && typeof agentOrId === 'object' ? agentOrId : null;
+      if (!liveAgent) { try { liveAgent = ctx.get('agents')?.get?.(boss.id) || null; } catch {} }
+      const title = titleOfSession(liveAgent?.session);
+      const cwd = liveAgent?.session?.header?.cwd;
+      let changed = false;
+      if (!boss.teamTitle && title) { boss.teamTitle = title; changed = true; }
+      if (!boss.workspaceName && typeof cwd === 'string' && cwd) {
+        boss.workspaceName = String(cwd).replace(/\\/g, '/').split('/').filter(Boolean).pop() || String(cwd);
+        changed = true;
+      }
+      if (changed) scheduleSave();
+    }
+    return boss;
   }
 
   function findAgent(reference, teamId) {
@@ -360,10 +434,29 @@ export function apply(ctx, rawConfig = {}) {
 
   function buildView() {
     const items = memory.getItems();
+    const teamMap = new Map();
+    for (const agent of state.agents) {
+      const tid = agent.teamId || agent.id;
+      if (!teamMap.has(tid)) teamMap.set(tid, { id: tid, bossId: null, title: '', workspace: '', memberCount: 0, working: 0, updatedAt: 0 });
+      const team = teamMap.get(tid);
+      if (agent.kind === 'boss') {
+        team.bossId = agent.id;
+        if (agent.teamTitle) team.title = agent.teamTitle;
+        if (agent.workspaceName) team.workspace = agent.workspaceName;
+      } else {
+        team.memberCount += 1;
+      }
+      if (agent.status === 'working' || agent.status === 'thinking') team.working += 1;
+      if ((agent.updatedAt || 0) > team.updatedAt) team.updatedAt = agent.updatedAt || 0;
+    }
+    const teams = [...teamMap.values()]
+      .map((team) => ({ ...team, bossName: 'Boss', title: team.title || ('Boss ' + String(team.id).slice(0, 6)) }))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
     return {
       version: 1,
       now: now(),
       memory: { available: memory.available, dir: memory.dir || null },
+      teams,
       agents: state.agents.map((agent) => ({
         ...agent,
         memory: agent.kind === 'boss' ? [] : memoryFor(agent, items),
@@ -422,17 +515,11 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.on('subagent/start', (info) => on(info, () => {
     if (!info || typeof info.id !== 'string') return;
-    if (info.parentSessionId) ensureBoss(info.parentSessionId);
-    const parent = state.agents.find((item) => item.id === info.parentSessionId);
-    const agent = ensureAgent({
-      id: info.id,
-      role: info.provider ? `subagent (${info.provider})` : 'Agent',
-      kind: 'subagent',
-      parentId: info.parentSessionId || null,
-      teamId: parent?.teamId || info.parentSessionId || info.id,
-      provider: info.provider || provider,
-    });
-    if (!Array.isArray(agent.activity) || agent.activity.length === 0) pushActivity(agent, 'system', `加入团队 · ${agent.role}`);
+    // Only explicit hires (team_spawn_agent / panel "add member") belong to the roster.
+    // One-shot or built-in subagent runs are NOT added as members.
+    const agent = state.agents.find((item) => item.id === info.id);
+    if (!agent) return;
+    pushActivity(agent, 'system', '开始运行');
     touch(agent, { status: 'working', currentTool: null, lastError: null });
   }));
 
@@ -514,6 +601,9 @@ export function apply(ctx, rawConfig = {}) {
           if (queued) {
             queued.status = 'delivered';
             queued.deliveredAt = now();
+          }
+          if (agent.kind === 'boss' && !agent.teamTitle) {
+            agent.teamTitle = truncate(text, 24);
           }
         }
         touch(agent, { status: agent.status === 'blocked' ? 'blocked' : 'working', lastError: null });
@@ -680,10 +770,95 @@ export function apply(ctx, rawConfig = {}) {
       provider,
       model: model || null,
     });
+    agent.hired = true;
     if (!Array.isArray(agent.activity) || agent.activity.length === 0) pushActivity(agent, 'system', `加入团队 · ${cleanRole}`);
     touch(agent, { status: 'working', currentTask: truncate(cleanPrompt, 120), currentTool: null, lastError: null, celebrateAt: 0 });
     recordMessage(root.id, agent.id, cleanPrompt, 'dispatch');
     return { agent, root };
+  }
+
+  /**
+   * Auto-provision the default roster for a Boss's team (once per team).
+   * Skipped roles already present in the team; `skipRole` lets an explicit
+   * team_spawn_agent call provide that role itself without creating a duplicate.
+   */
+  /** Hire the missing roles of `defs` for this team; existing same-role members are reused. */
+  async function provisionMembers(subagents, rootAgent, defs, skipRole) {
+    const boss = ensureBoss(rootAgent);
+    const created = [];
+    if (!boss) return created;
+    const members = () => state.agents.filter((a) => a.teamId === boss.id && a.kind !== 'boss');
+    const skipKey = typeof skipRole === 'string' && skipRole.trim() ? skipRole.trim().toLowerCase() : '';
+    for (const def of defs || []) {
+      const role = String(def && def.role || '').trim();
+      if (!role) continue;
+      const key = role.toLowerCase();
+      if (skipKey && key === skipKey) continue;
+      if (members().some((a) => String(a.role || '').toLowerCase() === key)) continue;
+      let name = typeof def.name === 'string' && def.name.trim() ? def.name.trim() : undefined;
+      if (name && members().some((a) => String(a.name || '').toLowerCase() === name.toLowerCase())) name = undefined;
+      const prompt = typeof def.prompt === 'string' && def.prompt.trim()
+        ? def.prompt.trim()
+        : `你是团队的${role}。先简短说明你已就位并待命，等待 Boss 派发具体任务。`;
+      try {
+        const { agent } = await spawnMember({
+          subagents,
+          parent: rootAgent,
+          role,
+          prompt,
+          name,
+          model: typeof def.model === 'string' && def.model.trim() ? def.model.trim() : undefined,
+          signal: AbortSignal.timeout(30000),
+        });
+        created.push(agent.id);
+      } catch (error) {
+        ctx.logger?.warn?.(`pixel-office: hire failed for ${role}: ${errorText(error)}`);
+      }
+    }
+    if (created.length) touch(boss, {});
+    return created;
+  }
+
+  /**
+   * Config-fixed auto-provisioning (only when the user configured defaultMembers
+   * or a fixed teamPreset). In the default "auto" mode this does nothing and the
+   * Boss model chooses the roster with team_setup / role-on-demand assignment.
+   */
+  function ensureDefaultTeam(subagents, rootAgent, skipRole) {
+    const boss = ensureBoss(rootAgent);
+    if (!boss) return Promise.resolve([]);
+    if (seedingTeams.has(boss.id)) return seedingTeams.get(boss.id);
+    if (boss.autoTeamSeeded) return Promise.resolve([]);
+    const fixed = fixedDefaultMembers();
+    if (!fixed || !fixed.length) return Promise.resolve([]);
+    boss.autoTeamSeeded = true;
+    scheduleSave();
+    const run = provisionMembers(subagents, rootAgent, fixed, skipRole).finally(() => seedingTeams.delete(boss.id));
+    seedingTeams.set(boss.id, run);
+    return run;
+  }
+
+  function removeMember(agent, rootAgent) {
+    if (!agent || agent.kind === 'boss') return false;
+    // Pending approvals of a fired member go back to DSH's native UI.
+    for (const entry of [...pendingApprovals.values()]) {
+      if (entry.agentId === agent.id) { try { entry.toNative(); } catch {} }
+    }
+    try {
+      const subagents = ctx.get('subagents');
+      if (subagents && rootAgent) subagents.interrupt(agent.id, { kind: 'ancestor', agent: rootAgent });
+    } catch {}
+    const activation = activations.get(agent.id);
+    activations.delete(agent.id);
+    try {
+      const pending = activation?.dispose?.();
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch {}
+    // Roster removal only: the DSH session log stays intact.
+    state.agents = state.agents.filter((item) => item.id !== agent.id);
+    state.updatedAt = now();
+    scheduleSave();
+    return true;
   }
 
   function tool(name, description, parameters, execute) {
@@ -723,13 +898,36 @@ export function apply(ctx, rawConfig = {}) {
       const subagents = requireSubagents();
       const parent = exec.agent;
       if (!parent) throw new Error('requires a calling agent (team tools run inside an agent turn)');
+      const role = String(args.role || '').trim();
+      if (!role) throw new Error('role is required');
       const childName = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : undefined;
       const model = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
+      const root = rootOf(subagents, parent);
+      // First office use of a new Boss: auto-hire the default roster (except the role hired right now).
+      await ensureDefaultTeam(subagents, root, role);
+      // Same role/name already on the roster: reuse that member instead of creating a duplicate.
+      const lowerRole = role.toLowerCase();
+      const existing = state.agents.find((a) => a.teamId === root.id && a.kind !== 'boss'
+        && (String(a.role || '').toLowerCase() === lowerRole
+          || (childName && String(a.name || '').toLowerCase() === childName.toLowerCase())));
+      if (existing) {
+        const promptText = String(args.prompt || '').trim();
+        if (promptText) {
+          await subagents.sendMessage(root, existing.id, [{ type: 'text', text: promptText }], { signal: exec.signal });
+          touch(existing, { status: 'working', currentTool: null, lastError: null, celebrateAt: 0 });
+          recordMessage(root.id, existing.id, promptText, 'dispatch');
+        }
+        return JSON.stringify({
+          ok: true, reused: true, agentId: existing.id, name: existing.name, role: existing.role,
+          provider: existing.provider, status: existing.status,
+        }, null, 2);
+      }
       const { agent } = await spawnMember({
-        subagents, parent, role: args.role, prompt: args.prompt, name: childName, model, signal: exec.signal,
+        subagents, parent, role, prompt: args.prompt, name: childName, model, signal: exec.signal,
       });
       return JSON.stringify({
         ok: true,
+        reused: false,
         agentId: agent.id,
         name: agent.name,
         role: agent.role,
@@ -760,8 +958,18 @@ export function apply(ctx, rawConfig = {}) {
       if (!taskText) throw new Error('task is required');
       const root = rootOf(subagents, parent);
       ensureBoss(root);
-      const agent = findAgent(args.agentId, root.id);
-      if (!agent || agent.kind === 'boss') throw new Error(`unknown team member: ${args.agentId}`);
+      await ensureDefaultTeam(subagents, root);
+      let agent = findAgent(args.agentId, root.id);
+      if (agent && agent.kind === 'boss') agent = undefined;
+      if (!agent) {
+        // Model-driven roster: assigning work to a new role hires that role on demand.
+        const ref = String(args.agentId || '').trim();
+        if (!ref || /^(boss|主管)$/i.test(ref)) throw new Error(`unknown team member: ${args.agentId}`);
+        await provisionMembers(subagents, root, [{ role: ref.slice(0, 40) }], '');
+        agent = state.agents.find((a) => a.teamId === root.id && a.kind !== 'boss'
+          && (String(a.role || '').toLowerCase() === ref.toLowerCase() || String(a.name || '').toLowerCase() === ref.toLowerCase()));
+        if (!agent) throw new Error(`unknown team member: ${args.agentId}`);
+      }
       const taskId = `t${now().toString(36)}-${state.tasks.length + 1}`;
       const dependsOn = Array.isArray(args.dependsOn) ? args.dependsOn.map(String) : [];
       state.tasks.push({
@@ -813,8 +1021,17 @@ export function apply(ctx, rawConfig = {}) {
       if (!content) throw new Error('content is required');
       const root = rootOf(subagents, parent);
       ensureBoss(root);
-      const agent = findAgent(args.to, root.id);
-      if (!agent || agent.kind === 'boss') throw new Error(`unknown team member: ${args.to}`);
+      await ensureDefaultTeam(subagents, root);
+      let agent = findAgent(args.to, root.id);
+      if (agent && agent.kind === 'boss') agent = undefined;
+      if (!agent) {
+        const ref = String(args.to || '').trim();
+        if (!ref || /^(boss|主管)$/i.test(ref)) throw new Error(`unknown team member: ${args.to}`);
+        await provisionMembers(subagents, root, [{ role: ref.slice(0, 40) }], '');
+        agent = state.agents.find((a) => a.teamId === root.id && a.kind !== 'boss'
+          && (String(a.role || '').toLowerCase() === ref.toLowerCase() || String(a.name || '').toLowerCase() === ref.toLowerCase()));
+        if (!agent) throw new Error(`unknown team member: ${args.to}`);
+      }
       await subagents.sendMessage(root, agent.id, [{ type: 'text', text: content }], { signal: exec.signal });
       if (agent.status === 'idle' || agent.status === 'done') touch(agent, { status: 'working', currentTool: null, lastError: null, celebrateAt: 0 });
       recordMessage(root.id, agent.id, content, 'message');
@@ -839,6 +1056,7 @@ export function apply(ctx, rawConfig = {}) {
       if (!parent) throw new Error('requires a calling agent');
       const root = rootOf(subagents, parent);
       ensureBoss(root);
+      await ensureDefaultTeam(subagents, root);
       const agent = findAgent(args.agentId, root.id);
       if (!agent || agent.kind === 'boss') throw new Error(`unknown team member: ${args.agentId}`);
       subagents.interrupt(agent.id, { kind: 'ancestor', agent: root });
@@ -848,10 +1066,101 @@ export function apply(ctx, rawConfig = {}) {
   )));
 
   ctx.effect(() => ctx.tools.register(tool(
+    'team_remove_agent',
+    'Remove (fire) a member from the pixel-office team roster. The member disappears from the office and its activation is disposed; its DSH session log remains intact (no DSH session data is deleted), and it can be re-hired later with team_spawn_agent. Use this for members you no longer need.',
+    {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string', description: 'Member to remove: agentId, name, or role.' },
+      },
+      required: ['agentId'],
+      additionalProperties: false,
+    },
+    async (args, exec) => {
+      const subagents = requireSubagents();
+      const parent = exec.agent;
+      if (!parent) throw new Error('requires a calling agent');
+      const root = rootOf(subagents, parent);
+      ensureBoss(root);
+      await ensureDefaultTeam(subagents, root);
+      const agent = findAgent(args.agentId, root.id);
+      if (!agent || agent.kind === 'boss') throw new Error(`unknown team member: ${args.agentId}`);
+      const removedId = agent.id;
+      const removedName = agent.name;
+      removeMember(agent, root);
+      return JSON.stringify({ ok: true, removed: removedId, name: removedName }, null, 2);
+    },
+  )));
+
+  ctx.effect(() => ctx.tools.register(tool(
+    'team_setup',
+    'Choose and provision the team roster for THIS session/project according to the task type. Call it once at the start of a new project or when the task type changes. preset: knowledge (Researcher / Analyst / Writer) | software (Engineer / Reviewer / Tester) | content (Researcher / Writer / Editor); or omit preset and pass members [{role, name?, prompt?, model?}] for a custom roster. Existing same-role members are reused; missing roles are hired and appear in the office. After setup use team_assign_task / team_send_message to give work.',
+    {
+      type: 'object',
+      properties: {
+        preset: { type: 'string', description: 'knowledge | software | content' },
+        members: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              role: { type: 'string' },
+              name: { type: 'string' },
+              prompt: { type: 'string' },
+              model: { type: 'string' },
+            },
+            required: ['role'],
+            additionalProperties: false,
+          },
+          description: 'Custom roster (overrides preset).',
+        },
+      },
+      additionalProperties: false,
+    },
+    async (args, exec) => {
+      const subagents = requireSubagents();
+      const parent = exec.agent;
+      if (!parent) throw new Error('requires a calling agent');
+      const root = rootOf(subagents, parent);
+      const boss = ensureBoss(root);
+      let defs;
+      let label;
+      if (Array.isArray(args.members) && args.members.length) {
+        defs = args.members.filter((m) => m && typeof m === 'object');
+        label = 'custom';
+      } else {
+        const preset = typeof args.preset === 'string' ? args.preset.trim().toLowerCase() : '';
+        if (!preset || !TEAM_PRESETS[preset]) {
+          throw new Error(`unknown preset: ${preset || '(empty)'} (use knowledge | software | content, or pass members)`);
+        }
+        defs = TEAM_PRESETS[preset];
+        label = preset;
+      }
+      if (seedingTeams.has(boss.id)) { try { await seedingTeams.get(boss.id); } catch {} }
+      const created = await provisionMembers(subagents, root, defs, '');
+      boss.autoTeamSeeded = true;
+      touch(boss, {});
+      const teamMembers = state.agents
+        .filter((a) => a.teamId === boss.id && a.kind !== 'boss')
+        .map((a) => ({ id: a.id, name: a.name, role: a.role, status: a.status }));
+      return JSON.stringify({ ok: true, preset: label, created, members: teamMembers }, null, 2);
+    },
+  )));
+
+  ctx.effect(() => ctx.tools.register(tool(
     'team_get_status',
-    'Read the pixel-office team status: every tracked member with status (working/idle/blocked/error), current tool, current task and last summary, plus recent tasks. Read-only.',
+    'Read the pixel-office team status: every tracked member with status (working/idle/blocked/error), current tool, current task and last summary, plus recent tasks. Read-only. On first use for a new Boss it also provisions the default team roster.',
     { type: 'object', properties: {}, additionalProperties: false },
-    async () => JSON.stringify(buildToolStatus(), null, 2),
+    async (_args, exec) => {
+      const parent = exec.agent;
+      const subagents = ctx.get('subagents');
+      if (parent && subagents) {
+        const root = rootOf(subagents, parent);
+        ensureBoss(root);
+        await ensureDefaultTeam(subagents, root);
+      }
+      return JSON.stringify(buildToolStatus(), null, 2);
+    },
   )));
 
   // -------------------------------------------------------------- HTTP routes
@@ -889,8 +1198,29 @@ export function apply(ctx, rawConfig = {}) {
     const findFromUi = (reference) => {
       const ref = String(reference || '').trim();
       if (!ref) return undefined;
-      return state.agents.find((agent) => agent.id === ref) || state.agents.find((agent) => agent.name === ref);
+      const pool = (typeof cmd.teamId === 'string' && cmd.teamId.trim())
+        ? state.agents.filter((agent) => agent.teamId === cmd.teamId.trim())
+        : state.agents;
+      return pool.find((agent) => agent.id === ref) || pool.find((agent) => agent.name === ref);
     };
+
+    if (action === 'ensureTeam') {
+      if (!subagents) return { status: 503, body: { ok: false, error: 'subagents-unavailable' } };
+      const tid = typeof cmd.teamId === 'string' ? cmd.teamId.trim() : '';
+      if (!tid) return { status: 400, body: { ok: false, error: 'teamId-required' } };
+      const live = ctx.get('agents')?.get?.(tid);
+      if (!live) return { status: 409, body: { ok: false, error: 'team-not-live' } };
+      const header = live?.session?.header;
+      if (header && header.parentSession) return { status: 409, body: { ok: false, error: 'not-a-root' } };
+      const existing = state.agents.find((a) => a.id === tid);
+      if (existing && existing.kind !== 'boss') return { status: 409, body: { ok: false, error: 'not-a-root' } };
+      try {
+        const created = await ensureDefaultTeam(subagents, live);
+        return { status: 200, body: { ok: true, teamId: tid, created } };
+      } catch (error) {
+        return { status: 502, body: { ok: false, error: errorText(error) } };
+      }
+    }
 
     if (action === 'spawn') {
       if (!subagents) return { status: 503, body: { ok: false, error: 'subagents-unavailable' } };
@@ -901,24 +1231,44 @@ export function apply(ctx, rawConfig = {}) {
         : `你已加入像素办公室团队，角色：${role}。先简要说明你负责什么，然后待命等待 Boss 派发任务。`;
       const agentsService = ctx.get('agents');
       let root = null;
-      for (const a of state.agents) {
-        if (a.kind !== 'boss') continue;
-        const live = agentsService?.get?.(a.id);
-        if (live) { root = live; break; }
-      }
-      if (!root) {
+      const requestedTeam = typeof cmd.teamId === 'string' ? cmd.teamId.trim() : '';
+      if (requestedTeam) {
+        // The panel passes the currently selected team's Boss session id.
+        root = agentsService?.get?.(requestedTeam) || null;
+        if (!root) {
+          return { status: 409, body: { ok: false, error: 'team-not-live', message: '该团队的 Boss 会话当前不在运行中：在该会话里发一条消息唤醒后再添加成员' } };
+        }
+      } else {
         for (const a of state.agents) {
+          if (a.kind !== 'boss') continue;
           const live = agentsService?.get?.(a.id);
           if (live) { root = live; break; }
         }
-      }
-      if (!root) {
-        return { status: 409, body: { ok: false, error: 'no-live-root', message: '当前没有运行中的 Boss 会话：先在对话里调用一次 team_* 工具再添加成员' } };
+        if (!root) {
+          for (const a of state.agents) {
+            const live = agentsService?.get?.(a.id);
+            if (live) { root = live; break; }
+          }
+        }
+        if (!root) {
+          return { status: 409, body: { ok: false, error: 'no-live-root', message: '当前没有运行中的 Boss 会话：先在对话里调用一次 team_* 工具再添加成员' } };
+        }
       }
       try {
+        await ensureDefaultTeam(subagents, root, role);
+        const lowerRole = role.toLowerCase();
+        const existing = state.agents.find((a) => a.teamId === root.id && a.kind !== 'boss'
+          && (String(a.role || '').toLowerCase() === lowerRole
+            || (typeof cmd.name === 'string' && cmd.name.trim() && String(a.name || '').toLowerCase() === cmd.name.trim().toLowerCase())));
+        if (existing) {
+          await subagents.sendMessage(root, existing.id, [{ type: 'text', text: promptText }], { signal: AbortSignal.timeout(15000) });
+          touch(existing, { status: 'working', currentTool: null, lastError: null, celebrateAt: 0 });
+          recordMessage(root.id, existing.id, promptText, 'dispatch');
+          return { status: 200, body: { ok: true, reused: true, agentId: existing.id, name: existing.name, role: existing.role } };
+        }
         const name = typeof cmd.name === 'string' && cmd.name.trim() ? cmd.name.trim() : undefined;
         const { agent } = await spawnMember({ subagents, parent: root, role, prompt: promptText, name, signal: AbortSignal.timeout(30000) });
-        return { status: 200, body: { ok: true, agentId: agent.id, name: agent.name, role: agent.role } };
+        return { status: 200, body: { ok: true, reused: false, agentId: agent.id, name: agent.name, role: agent.role } };
       } catch (error) {
         return { status: 502, body: { ok: false, error: errorText(error) } };
       }
@@ -994,6 +1344,17 @@ export function apply(ctx, rawConfig = {}) {
       }
       touch(target, { status: 'idle', currentTool: null });
       return { status: 200, body: { ok: true, interrupted: target.id } };
+    }
+
+    if (action === 'remove') {
+      const target = findFromUi(cmd.agentId ?? cmd.to);
+      if (!target) return { status: 404, body: { ok: false, error: 'agent-not-found' } };
+      if (target.kind === 'boss') return { status: 409, body: { ok: false, error: 'boss-not-removable' } };
+      const rootId = target.teamId || target.parentId;
+      const root = rootId ? ctx.get('agents')?.get?.(rootId) : undefined;
+      const removedId = target.id;
+      removeMember(target, root || undefined);
+      return { status: 200, body: { ok: true, removed: removedId } };
     }
 
     return { status: 400, body: { ok: false, error: 'unknown-action' } };

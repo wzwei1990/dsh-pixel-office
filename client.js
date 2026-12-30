@@ -1,8 +1,9 @@
 /**
  * dsh-pixel-office — Client half.
  *
- * A frame-wide floating "pixel office + command center" registered on
- * `shell.overlay`. React handles the window chrome (title bar, tabs, agent cards,
+ * A "pixel office + command center" main panel opened from the left sidebar
+ * (`sidebar.panellist` entry + `main` key `pixel-office`, same mechanism as the
+ * memory-system panel). React handles the chrome (header, tabs, agent cards,
  * queue, add-agent dialog); the office scene is drawn with Canvas 2D.
  * Host state comes from GET /pixel-office/state; user actions go to
  * POST /pixel-office/command.
@@ -16,11 +17,11 @@ window.__ModuleLoader__.load({
 
     const W = 960;
     const H = 600;
-    const UI_KEY = 'dsh-pixel-office:ui:v2';
     const POLL_MS = 1000;
 
     const ZH = {
       title: '像素办公室', sub: 'PIXEL OFFICE',
+      back: '返回会话',
       working: '工作中', thinking: '思考中', idle: '空闲', blocked: '等待审批', error: '出错', done: '完成',
       commandCenter: '指挥中心', runsFloor: '主管正在调度全局',
       tabActivity: '活动', tabTerminal: '终端', tabTasks: '任务', tabMemory: '记忆',
@@ -29,10 +30,12 @@ window.__ModuleLoader__.load({
       emptyFeed: '暂无活动',
       emptyTasks: '暂无任务',
       openSession: '打开会话', send: '发送', interrupt: '中断',
+      removeMember: '移除成员', removeHint: '从办公室名册移除（不删除 DSH 会话记录）',
       sendPlaceholder: '给 TA 发消息…',
       queueLabel: '消息队列', queuePlaceholder: '排队一条消息…', queueSend: '发送 →',
       boss: 'Boss（主管）', members: '成员',
       emptyHint: '等待 team_spawn_agent 派出第一位成员…',
+      noMembersHint: '团队还没有成员：让 Boss 用 team_setup 按任务组队（knowledge/software/content），或点「+ 添加成员」',
       collapse: '折叠', expand: '展开',
       hintBoss: '给 Boss 的消息请在对话输入框发送',
       offline: '未连接到 Host 像素办公室服务',
@@ -45,12 +48,14 @@ window.__ModuleLoader__.load({
       memoryOn: 'memory · mnemon', memoryOff: 'memory · —',
       ctxLabel: 'ctx', defaultModel: '默认模型', since: '更新于',
       pin: '置顶', unpin: '取消置顶',
+      team: '团队',
       approvals: '待审批', allowOnce: '允许一次', reject: '拒绝', nativeApproval: '交给 DSH 原生审批',
       statTools: '工具', statTasks: '任务', statQueued: '排队',
       deps: '依赖', queueSection: '队列（QUEUE）', queueQueued: '排队中', queueDelivered: '已送达',
     };
     const EN = {
       title: 'Pixel office', sub: 'PIXEL OFFICE',
+      back: 'Back to chat',
       working: 'Working', thinking: 'Thinking', idle: 'Idle', blocked: 'Waiting approval', error: 'Error', done: 'Done',
       commandCenter: 'COMMAND CENTER', runsFloor: 'runs the floor',
       tabActivity: 'Activity', tabTerminal: 'Terminal', tabTasks: 'Tasks', tabMemory: 'Memory',
@@ -59,10 +64,12 @@ window.__ModuleLoader__.load({
       emptyFeed: 'No activity yet',
       emptyTasks: 'No tasks yet',
       openSession: 'Open session', send: 'Send', interrupt: 'Interrupt',
+      removeMember: 'Remove member', removeHint: 'Remove from the office roster (DSH session log is kept)',
       sendPlaceholder: 'Message this agent…',
       queueLabel: 'QUEUE', queuePlaceholder: 'Queue a message…', queueSend: 'send →',
       boss: 'Boss', members: 'members',
       emptyHint: 'Waiting for team_spawn_agent to spawn the first member…',
+      noMembersHint: 'No members yet: ask Boss to call team_setup (knowledge/software/content) or click "+ add agent"',
       collapse: 'Collapse', expand: 'Expand',
       hintBoss: 'Send Boss messages from the chat composer instead',
       offline: 'Host pixel-office service is not reachable',
@@ -75,6 +82,7 @@ window.__ModuleLoader__.load({
       memoryOn: 'memory · mnemon', memoryOff: 'memory · —',
       ctxLabel: 'ctx', defaultModel: 'default model', since: 'updated',
       pin: 'Pin on top', unpin: 'Unpin',
+      team: 'Team',
       approvals: 'Pending approval', allowOnce: 'Allow once', reject: 'Reject', nativeApproval: 'Use DSH approval UI',
       statTools: 'tools', statTasks: 'tasks', statQueued: 'queued',
       deps: 'depends on', queueSection: 'QUEUE', queueQueued: 'queued', queueDelivered: 'delivered',
@@ -142,39 +150,6 @@ window.__ModuleLoader__.load({
       if (s < 60) return s + 's';
       if (s < 3600) return Math.floor(s / 60) + 'm';
       return Math.floor(s / 3600) + 'h' + Math.floor((s % 3600) / 60) + 'm';
-    }
-
-    function loadBox() {
-      const vw = typeof window === 'undefined' ? 1440 : window.innerWidth;
-      const vh = typeof window === 'undefined' ? 900 : window.innerHeight;
-      const width = clamp(vw - 96, 720, 1240);
-      const height = clamp(vh - 110, 540, 820);
-      const fallback = { left: Math.max(12, Math.round((vw - width) / 2)), top: 48, width, height, collapsed: false, pinned: false };
-      if (typeof localStorage === 'undefined') return fallback;
-      try {
-        const raw = localStorage.getItem(UI_KEY);
-        if (!raw) return fallback;
-        const saved = JSON.parse(raw);
-        if (!saved || typeof saved !== 'object') return fallback;
-        return {
-          left: Number.isFinite(saved.left) ? clamp(saved.left, 0, Math.max(0, vw - 160)) : fallback.left,
-          top: Number.isFinite(saved.top) ? clamp(saved.top, 0, Math.max(0, vh - 60)) : fallback.top,
-          width: Number.isFinite(saved.width) ? clamp(saved.width, 640, 1400) : fallback.width,
-          height: Number.isFinite(saved.height) ? clamp(saved.height, 420, 900) : fallback.height,
-          collapsed: saved.collapsed === true,
-          pinned: saved.pinned === true,
-        };
-      } catch {
-        return fallback;
-      }
-    }
-    function saveBox(box) {
-      if (typeof localStorage === 'undefined') return;
-      try {
-        localStorage.setItem(UI_KEY, JSON.stringify({
-          left: box.left, top: box.top, width: box.width, height: box.height, collapsed: box.collapsed, pinned: box.pinned === true,
-        }));
-      } catch {}
     }
 
     // ------------------------------------------------------------ canvas helpers
@@ -806,10 +781,9 @@ window.__ModuleLoader__.load({
     function PixelOffice(props) {
       const t = typeof props.t === 'function' ? props.t : (key) => ZH[key] || key;
       const openSession = props.openSession;
+      const backToConversation = props.backToConversation;
       const [view, setView] = useState(null);
       const [error, setError] = useState(null);
-      const [box, setBox] = useState(loadBox);
-      const [collapsed, setCollapsed] = useState(() => loadBox().collapsed);
       const [selectedId, setSelectedId] = useState(null);
       const [tab, setTab] = useState('activity');
       const [queueTarget, setQueueTarget] = useState('boss');
@@ -822,20 +796,19 @@ window.__ModuleLoader__.load({
       const [addName, setAddName] = useState('');
       const [addPrompt, setAddPrompt] = useState('');
       const [addError, setAddError] = useState(null);
+      const [teamId, setTeamId] = useState(() => {
+        try { return (typeof localStorage !== 'undefined' && localStorage.getItem('dsh-pixel-office:team')) || null; } catch { return null; }
+      });
+      const [currentSessionId, setCurrentSessionId] = useState(null);
       const canvasRef = useRef(null);
       const viewRef = useRef(null);
       const posRef = useRef({ pos: new Map(), last: 0, dt: 16 });
       const hitRef = useRef([]);
-      const boxRef = useRef(box);
-      const collapsedRef = useRef(collapsed);
       const terminalRef = useRef(null);
-      boxRef.current = box;
-      collapsedRef.current = collapsed;
+      const ensuredRef = useRef(new Set());
       viewRef.current = view;
       const tRef = useRef(t);
       tRef.current = t;
-
-      useEffect(() => { saveBox({ ...box, collapsed }); }, [box, collapsed]);
 
       useEffect(() => {
         let alive = true;
@@ -866,7 +839,60 @@ window.__ModuleLoader__.load({
         return () => cancelAnimationFrame(raf);
       }, []);
 
-      const agents = (view && Array.isArray(view.agents)) ? view.agents : [];
+      useEffect(() => {
+        try {
+          if (typeof localStorage !== 'undefined') {
+            if (teamId) localStorage.setItem('dsh-pixel-office:team', teamId);
+            else if (typeof localStorage.removeItem === 'function') localStorage.removeItem('dsh-pixel-office:team');
+          }
+        } catch {}
+      }, [teamId]);
+
+      useEffect(() => {
+        if (typeof props.subscribeCurrentSession !== 'function') return undefined;
+        return props.subscribeCurrentSession((id) => setCurrentSessionId(id || null));
+      }, []);
+
+      useEffect(() => {
+        if (!currentSessionId) return;
+        const teamList = (view && Array.isArray(view.teams)) ? view.teams : [];
+        if (teamList.some((tm) => tm.id === currentSessionId)) setTeamId(currentSessionId);
+      }, [currentSessionId, view]);
+
+      const allAgents = (view && Array.isArray(view.agents)) ? view.agents : [];
+      const teams = (view && Array.isArray(view.teams)) ? view.teams : [];
+      const effectiveTeamId = (teamId && teams.some((tm) => tm.id === teamId)) ? teamId : (teams.length ? teams[0].id : null);
+      const agents = effectiveTeamId ? allAgents.filter((a) => a.teamId === effectiveTeamId) : (teams.length ? [] : allAgents);
+      const currentTeam = teams.find((tm) => tm.id === effectiveTeamId) || null;
+      viewRef.current = view ? { ...view, agents } : view;
+
+      // New session opened in the office panel: ask the Host to provision the default roster once.
+      useEffect(() => {
+        if (!currentSessionId) return;
+        const list = (view && Array.isArray(view.teams)) ? view.teams : [];
+        if (list.some((tm) => tm.id === currentSessionId)) return;
+        if (ensuredRef.current.has(currentSessionId)) return;
+        ensuredRef.current.add(currentSessionId);
+        let alive = true;
+        (async () => {
+          try {
+            const res = await fetch('/pixel-office/command', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', 'x-pixel-office': '1' },
+              body: JSON.stringify({ action: 'ensureTeam', teamId: currentSessionId }),
+            });
+            if (!alive) return;
+            if (!res.ok) {
+              const data = await res.json().catch(() => null);
+              if (data && (data.error === 'not-a-root' || data.error === 'subagents-unavailable')) return;
+              ensuredRef.current.delete(currentSessionId);
+            }
+          } catch {
+            ensuredRef.current.delete(currentSessionId);
+          }
+        })();
+        return () => { alive = false; };
+      }, [currentSessionId, view]);
       const bosses = agents.filter((a) => a.kind === 'boss');
       const subs = agents.filter((a) => a.kind !== 'boss');
       const boss = bosses[0] || null;
@@ -940,45 +966,6 @@ window.__ModuleLoader__.load({
         }
       }, [selectAgent]);
 
-      const onTitlePointerDown = useCallback((event) => {
-        if (event.button !== undefined && event.button !== 0) return;
-        if (event.target && event.target.closest && event.target.closest('button')) return;
-        event.preventDefault();
-        const startX = event.clientX;
-        const startY = event.clientY;
-        const origin = { left: boxRef.current.left, top: boxRef.current.top };
-        const move = (ev) => {
-          const nextLeft = clamp(origin.left + ev.clientX - startX, 0, Math.max(0, window.innerWidth - 120));
-          const nextTop = clamp(origin.top + ev.clientY - startY, 0, Math.max(0, window.innerHeight - 36));
-          setBox((prev) => ({ ...prev, left: nextLeft, top: nextTop }));
-        };
-        const up = () => {
-          window.removeEventListener('pointermove', move);
-          window.removeEventListener('pointerup', up);
-        };
-        window.addEventListener('pointermove', move);
-        window.addEventListener('pointerup', up);
-      }, []);
-
-      const onResizePointerDown = useCallback((event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        const startX = event.clientX;
-        const startY = event.clientY;
-        const origin = { width: boxRef.current.width, height: boxRef.current.height };
-        const move = (ev) => {
-          const nextWidth = clamp(origin.width + ev.clientX - startX, 640, 1400);
-          const nextHeight = clamp(origin.height + ev.clientY - startY, 420, 900);
-          setBox((prev) => ({ ...prev, width: nextWidth, height: nextHeight }));
-        };
-        const up = () => {
-          window.removeEventListener('pointermove', move);
-          window.removeEventListener('pointerup', up);
-        };
-        window.addEventListener('pointermove', move);
-        window.addEventListener('pointerup', up);
-      }, []);
-
       const sendToSelected = useCallback(async () => {
         const content = draft.trim();
         if (!active || !content || active.kind === 'boss') return;
@@ -1003,7 +990,10 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setAddError(null);
         try {
-          await postCommand({ action: 'spawn', role, name: addName.trim() || undefined, prompt: addPrompt.trim() || undefined });
+          await postCommand({
+            action: 'spawn', teamId: effectiveTeamId || undefined,
+            role, name: addName.trim() || undefined, prompt: addPrompt.trim() || undefined,
+          });
           setAddOpen(false);
           setAddRole('');
           setAddName('');
@@ -1014,7 +1004,7 @@ window.__ModuleLoader__.load({
         } finally {
           setBusy(false);
         }
-      }, [addName, addPrompt, addRole, flash, postCommand, t]);
+      }, [addName, addPrompt, addRole, effectiveTeamId, flash, postCommand, t]);
 
       const counts = { working: 0, idle: 0, blocked: 0, error: 0 };
       agents.forEach((a) => {
@@ -1030,9 +1020,11 @@ window.__ModuleLoader__.load({
         totals.tokensOut += a.tokensOut || 0;
         totals.toolCalls += a.toolCalls || 0;
       });
-      const taskList = (view && Array.isArray(view.tasks)) ? view.tasks : [];
-      const queueList = (view && Array.isArray(view.queue)) ? view.queue : [];
-      const pendingApprovals = (view && Array.isArray(view.pendingApprovals)) ? view.pendingApprovals : [];
+      const teamAgentIds = new Set(agents.map((a) => a.id));
+      const inTeam = (id) => !effectiveTeamId || teamAgentIds.has(id);
+      const taskList = ((view && Array.isArray(view.tasks)) ? view.tasks : []).filter((task) => inTeam(task.agentId));
+      const queueList = ((view && Array.isArray(view.queue)) ? view.queue : []).filter((entry) => inTeam(entry.to));
+      const pendingApprovals = ((view && Array.isArray(view.pendingApprovals)) ? view.pendingApprovals : []).filter((ap) => inTeam(ap.agentId));
 
       const statusText = (s) => t(s || 'idle');
       const statusPill = (s) => h('span', {
@@ -1113,6 +1105,7 @@ window.__ModuleLoader__.load({
               agent.kind === 'boss' ? h('span', { className: 'po-role-badge' }, 'BOSS') : null,
               h('span', { className: 'po-pill po-pill-sm', style: { color: STATUS_COLOR[agent.status] || STATUS_COLOR.idle, background: STATUS_BG[agent.status] || STATUS_BG.idle } }, statusText(agent.status)),
             ),
+            agent.kind === 'boss' ? h('div', { className: 'po-card-line po-card-team' }, '⛺ ' + (currentTeam ? currentTeam.title : '')) : null,
             h('div', { className: 'po-card-line' }, '◈ ' + model),
             h('div', { className: 'po-card-line po-card-tool' }, tool),
             ctxRatio > 0
@@ -1139,6 +1132,10 @@ window.__ModuleLoader__.load({
           (active.status === 'working' || active.status === 'blocked' || active.status === 'thinking')
             ? h('button', { type: 'button', className: 'po-btn po-btn-warn', disabled: busy, onClick: () => runCommand({ action: 'interrupt', agentId: active.id }, '已请求中断') }, t('interrupt'))
             : null,
+          h('button', {
+            type: 'button', className: 'po-btn po-btn-warn', disabled: busy, title: t('removeHint'),
+            onClick: () => runCommand({ action: 'remove', teamId: effectiveTeamId, agentId: active.id }, '已移除 ' + active.name),
+          }, t('removeMember')),
           h('input', {
             className: 'po-input po-detail-input', value: draft, placeholder: t('sendPlaceholder'),
             onChange: (e) => setDraft(e.target.value),
@@ -1184,43 +1181,40 @@ window.__ModuleLoader__.load({
       );
 
       return h('div', {
-        className: 'po-root',
+        className: 'po-panel-root',
         'data-dsh-plugin': 'dsh-pixel-office',
-        style: {
-          left: box.left + 'px',
-          top: box.top + 'px',
-          width: box.width + 'px',
-          height: collapsed ? 'auto' : box.height + 'px',
-          zIndex: box.pinned ? 9999 : 60,
-        },
       },
         h('style', null, CSS),
-        h('div', { className: 'po-titlebar', onPointerDown: onTitlePointerDown },
+        h('div', { className: 'po-panel-header' },
+          h('button', {
+            type: 'button', className: 'po-back-btn',
+            onClick: () => { if (typeof backToConversation === 'function') backToConversation(); },
+          }, '‹ ' + t('back')),
           h('div', { className: 'po-brand' },
             h('span', { className: 'po-brand-mark', 'aria-hidden': true }, '▦'),
-            h('span', { className: 'po-title' }, t('title')),
+            h('span', { className: 'po-panel-title' }, t('title')),
             h('span', { className: 'po-sub' }, t('sub')),
             h('span', { className: 'po-counts' },
-              h('span', { style: { color: '#5ee6a8' } }, '● ' + counts.working),
-              h('span', { style: { color: '#9a93b8' } }, '● ' + counts.idle),
-              h('span', { style: { color: '#ffd166' } }, '● ' + counts.blocked),
-              counts.error ? h('span', { style: { color: '#ff6b7a' } }, '● ' + counts.error) : null,
+              h('span', { style: { color: '#2f9e6f' } }, '● ' + counts.working),
+              h('span', { style: { color: '#9a8f6a' } }, '● ' + counts.idle),
+              h('span', { style: { color: '#c98a1c' } }, '● ' + counts.blocked),
+              counts.error ? h('span', { style: { color: '#d9534f' } }, '● ' + counts.error) : null,
             ),
           ),
-          h('div', { className: 'po-window-actions' },
-            h('button', {
-              type: 'button', className: 'po-icon-btn', title: box.pinned ? t('unpin') : t('pin'),
-              onClick: () => setBox((prev) => ({ ...prev, pinned: !prev.pinned })),
-            }, box.pinned ? '▲' : '△'),
-            h('button', {
-              type: 'button', className: 'po-icon-btn', title: collapsed ? t('expand') : t('collapse'),
-              onClick: () => setCollapsed((v) => !v),
-            }, collapsed ? '▢' : '—'),
+          h('div', { className: 'po-header-right' },
+            teams.length > 1
+              ? h('select', {
+                  className: 'po-team-select', value: effectiveTeamId || '',
+                  onChange: (e) => setTeamId(e.target.value), title: t('team'),
+                }, teams.map((tm) => h('option', { key: tm.id, value: tm.id }, (tm.workspace ? tm.workspace + ' · ' : '') + (tm.title || tm.bossName) + ' · ' + tm.memberCount + ' ' + t('members'))))
+              : (teams.length === 1 ? h('span', { className: 'po-team-label', title: t('team') }, '⛺ ' + (teams[0].title || teams[0].bossName)) : null),
+            h('span', { className: 'po-header-stat' }, '↑ ' + fmtTokens(totals.tokensIn) + '  ↓ ' + fmtTokens(totals.tokensOut)),
+            h('span', { className: 'po-header-stat' }, t('statTools') + ' ' + totals.toolCalls + ' · ' + t('statTasks') + ' ' + taskList.length),
           ),
         ),
         error ? h('div', { className: 'po-banner po-banner-error' }, t('offline') + ' · ' + error) : null,
         notice ? h('div', { className: 'po-banner ' + (notice.tone === 'error' ? 'po-banner-error' : 'po-banner-ok') }, notice.message) : null,
-        collapsed ? null : h('div', { className: 'po-main' },
+        h('div', { className: 'po-main' },
           h('div', { className: 'po-left' },
             h('div', { className: 'po-scene' },
               h('canvas', {
@@ -1236,6 +1230,7 @@ window.__ModuleLoader__.load({
                 h('span', null, t('addAgent')),
               ),
               !agents.length ? h('div', { className: 'po-cards-empty' }, t('noBoss')) : null,
+              (agents.length > 0 && !subs.length) ? h('div', { className: 'po-cards-empty' }, t('noMembersHint')) : null,
             ),
           ),
           h('div', { className: 'po-cc' },
@@ -1244,7 +1239,7 @@ window.__ModuleLoader__.load({
               h('div', { className: 'po-cc-titles' },
                 h('div', { className: 'po-cc-title' }, t('commandCenter')),
                 h('div', { className: 'po-cc-sub' },
-                  active ? h('span', null, active.name + ' · ' + statusText(active.status) + (active.currentTool ? ' · ' + toolLabel(active.currentTool) : '')) : h('span', null, t('runsFloor')),
+                  active ? h('span', null, (active.kind === 'boss' && currentTeam ? active.name + ' · ' + currentTeam.title : active.name) + ' · ' + statusText(active.status) + (active.currentTool ? ' · ' + toolLabel(active.currentTool) : '')) : h('span', null, t('runsFloor')),
                 ),
               ),
             ),
@@ -1285,29 +1280,38 @@ window.__ModuleLoader__.load({
             ),
           ),
         ),
-        collapsed ? null : h('div', { className: 'po-resize', onPointerDown: onResizePointerDown, title: 'resize' }),
         modal,
       );
     }
 
     const CSS = `
-.po-root {
-  position: fixed; z-index: 60; display: flex; flex-direction: column;
-  pointer-events: auto; background: #f6f1e0; color: #241f19;
-  border: 2px solid #1b1712; border-radius: 10px;
-  box-shadow: 0 16px 48px rgba(0,0,0,.45);
+.po-panel-root {
+  width: 100%; height: 100%; min-height: 0; display: flex; flex-direction: column;
+  background: #f6f1e0; color: #241f19;
   font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 12px;
-  overflow: hidden; user-select: none; min-width: 640px;
+  overflow: hidden; user-select: none; box-sizing: border-box;
 }
-.po-titlebar {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 7px 10px; cursor: grab; flex: none;
-  background: #1b1712; color: #f6f1e0; border-bottom: 2px solid #000;
+.po-panel-header {
+  flex: none; display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+  background: #f6f1e0; border-bottom: 2px solid #1b1712;
 }
+.po-back-btn {
+  font: inherit; font-size: 12px; font-weight: 700; color: #241f19; background: #fffaf0;
+  border: 1.5px solid #8a7442; border-radius: 6px; padding: 5px 10px; cursor: pointer; white-space: nowrap;
+}
+.po-back-btn:hover { background: #f3e6c4; border-color: #1b1712; }
+.po-panel-title { font-weight: 800; letter-spacing: .5px; color: #1b1712; font-size: 15px; }
+.po-header-right { margin-left: auto; display: flex; gap: 10px; font-size: 10.5px; color: #6b5f47; white-space: nowrap; }
+.po-header-stat { white-space: nowrap; }
+.po-team-select {
+  font: inherit; font-size: 10.5px; color: #241f19; background: #fffaf0;
+  border: 1.5px solid #8a7442; border-radius: 5px; padding: 2px 6px; max-width: 280px;
+}
+.po-team-label { color: #6b5f47; font-size: 10.5px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-card-team { color: #8a5a12; }
 .po-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .po-brand-mark { color: #d9a33a; font-size: 15px; line-height: 1; }
-.po-title { font-weight: 800; letter-spacing: .5px; color: #f6f1e0; }
-.po-sub { font-size: 10px; letter-spacing: 2px; color: #b7a67e; }
+.po-sub { font-size: 10px; letter-spacing: 2px; color: #8a7442; }
 .po-counts { display: flex; gap: 6px; margin-left: 8px; font-size: 10px; }
 .po-window-actions { display: flex; gap: 4px; }
 .po-icon-btn {
@@ -1353,7 +1357,7 @@ window.__ModuleLoader__.load({
 }
 .po-add-card:hover { background: #f6f1e0; border-style: solid; }
 .po-add-plus { font-size: 20px; line-height: 1; color: #6b5a3a; }
-.po-cards-empty { align-self: center; font-size: 10px; color: #8a7c5e; padding: 0 8px; white-space: nowrap; }
+.po-cards-empty { align-self: center; font-size: 10px; color: #8a7c5e; padding: 0 8px; line-height: 1.45; min-width: 140px; max-width: 300px; white-space: normal; }
 .po-cc { flex: none; width: 330px; display: flex; flex-direction: column; min-height: 0; background: #f6f1e0; border-left: 2px solid #1b1712; }
 .po-cc-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 2px solid #1b1712; background: #efe7d2; }
 .po-cc-avatar { width: 38px; height: 42px; background: #f6f1e0; border: 1.5px solid #1b1712; border-radius: 4px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
@@ -1448,14 +1452,38 @@ window.__ModuleLoader__.load({
 .po-modal { width: 340px; max-width: 90%; background: #f6f1e0; border: 2px solid #1b1712; border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 10px 30px rgba(0,0,0,.4); }
 .po-modal-title { font-weight: 800; font-size: 13px; letter-spacing: .5px; }
 .po-modal-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 2px; }
+@media (max-width: 980px) {
+  .po-main { flex-direction: column; overflow: auto; }
+  .po-left { min-height: 420px; }
+  .po-scene { min-height: 320px; }
+  .po-cc { width: 100%; border-left: none; border-top: 2px solid #1b1712; }
+  .po-header-right { display: none; }
+}
 @media (max-width: 900px) {
   .po-cc { width: 280px; }
   .po-card { width: 172px; }
 }
 `;
 
+    function OfficePanelIcon(props) {
+      const size = props && typeof props.size === 'number' ? props.size : 16;
+      const active = !!(props && props.active);
+      return h('svg', {
+        width: size, height: size, viewBox: '0 0 24 24', fill: 'none',
+        stroke: 'currentColor', strokeWidth: active ? 2 : 1.7, strokeLinecap: 'round', strokeLinejoin: 'round',
+        'aria-hidden': true, style: { display: 'block' },
+      },
+        h('rect', { x: 3, y: 4, width: 18, height: 16, rx: 2, fill: active ? 'currentColor' : 'none', fillOpacity: active ? 0.16 : 0 }),
+        h('path', { d: 'M3 9h18' }),
+        h('path', { d: 'M9 20V9' }),
+        h('rect', { x: 5.2, y: 11.5, width: 1.8, height: 1.8, fill: 'currentColor', stroke: 'none' }),
+        h('rect', { x: 12, y: 11.5, width: 6, height: 1.8, fill: 'currentColor', stroke: 'none' }),
+        h('rect', { x: 12, y: 15, width: 4, height: 1.8, fill: 'currentColor', stroke: 'none' }),
+      );
+    }
+
     return {
-      inject: ['slots', 'locale', 'uiWorkspace'],
+      inject: ['slots', 'locale', 'uiWorkspace', 'layout', 'uiSession'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register('pixel-office', { zh: ZH, en: EN }));
         const t = ctx.locale.bind('pixel-office');
@@ -1466,13 +1494,35 @@ window.__ModuleLoader__.load({
             console.warn('pixel-office: openSession failed', error);
           }
         };
-        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name: 'shell.overlay',
-          id: 'pixel-office',
-          order: 40,
-          label: () => t('title'),
-          inject: () => ({ openSession, t }),
+        const backToConversation = () => {
+          try {
+            if (ctx.layout && typeof ctx.layout.selectPanel === 'function') ctx.layout.selectPanel(null);
+          } catch (error) {
+            console.warn('pixel-office: back to conversation failed', error);
+          }
+        };
+        const subscribeCurrentSession = (cb) => {
+          try {
+            const source = ctx.uiSession?.adapter?.current;
+            if (!source || typeof source.subscribe !== 'function' || typeof source.getSnapshot !== 'function') return () => {};
+            const read = () => {
+              const snap = source.getSnapshot();
+              return (snap && (snap.key || snap.sessionId)) || null;
+            };
+            cb(read());
+            return source.subscribe(() => cb(read()));
+          } catch {
+            return () => {};
+          }
+        };
+        // Left-menu entry (same pattern as the memory system panel): sidebar icon + main panel.
+        ctx.slots.inject('main', () => ctx.slots.register({
+          name: 'main', key: 'pixel-office',
+          inject: () => ({ openSession, backToConversation, subscribeCurrentSession, t }),
         }, PixelOffice));
+        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+          name: 'sidebar.panellist', id: 'pixel-office', order: 35, label: () => t('title'),
+        }, OfficePanelIcon));
       },
     };
   },
