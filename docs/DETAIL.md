@@ -35,6 +35,8 @@
 | `provider` | 子会话 provider，默认 `spawn`（DSH 内置 `subagent-spawn-in-process` 的 providerName） |
 | `stateFile` | 状态文件路径，留空 = `~/.dsh/pixel-office/state.json` |
 | `mnemonDataDir` | mnemon 数据目录，留空则自动探测（见上） |
+| `approvalViaOverlay` | 是否由浮层认领子成员审批（`approval/request` 以 `prepend` 监听），默认 `true`；Boss（root）的审批始终走 DSH 原生 UI |
+| `approvalWaitMs` | 浮层审批等待上限（毫秒），超时或请求被取消时回退原生/`cancelled`，默认 `90000` |
 
 ## 安装
 
@@ -49,8 +51,8 @@ dsh plugin --profile web add github:wzwei1990/dsh-pixel-office
 ## 当前进度
 
 - **P0（已完成）**：Host + Client 骨架；`team_spawn_agent` / `team_get_status`；`shell.overlay` 浮层 + Canvas 2D 场景；working / thinking / idle / blocked / error / done 状态映射；点击小人摘要卡（角色、状态、工具、任务、摘要、打开会话）。
-- **P1（部分完成）**：`team_assign_task` / `team_send_message` / `team_interrupt` / 浮层内发消息与中断 / 队列输入均已实现；摘要卡展示 dsh-mnemon 只读记忆摘要；任务交接由 `team_assign_task` 的返回提示 Boss 在同一轮调用 `mnemon_remember` 写锚点（Host 不在轮次外直接调 mnemon，避免 activeTurn 限制）。**未做**：浮层内直接批准/拒绝审批（当前 blocked 仅可视化，审批仍在 DSH 原生审批 UI 完成）；给 Boss 的队列投递（浮层会提示改用对话输入框）。
-- **P2（未做）**：行走路径/聚集动画、任务 DAG 视图、费用统计条、Pixi.js 迁移。
+- **P1（完成）**：`team_assign_task` / `team_send_message` / `team_interrupt` / 浮层内发消息与中断均已实现；QUEUE 具备真实语义：给 Boss 用 `agent.followup(createUserMessage)` 排到下一轮，给子成员用 `sendMessage`（运行中下一步 / 空闲起新回合），条目在任务页签展示并在目标 `user/message` 到达后标记 delivered；浮层内审批（`approval/request` prepend 认领子成员请求，允许一次 / 拒绝 / 交原生，超时回退）；摘要卡展示 dsh-mnemon 只读记忆摘要（目录自动扫描 profile）；任务交接由 `team_assign_task` 的返回提示 Boss 在同一轮调用 `mnemon_remember` 写锚点（Host 不在轮次外直接调 mnemon，遵守 activeTurn 限制）；置顶/拖拽/折叠/缩放/位置持久化；界面为办公室场景 + 成员卡 + 加人弹窗 + Command Center 四页签 + 统计条。
+- **P2（部分完成）**：行走动画、完成星光庆祝、`team_*` 协作工具时走到会议桌、显示器随工具变色、任务依赖展示、令牌/工具/任务/排队统计条。**未做**：图形化任务 DAG、费用统计、像素帧精灵动画、Pixi.js 迁移、多办公室。
 
 ## 关键接口确认（DSH 0.4.0-rc.2 实测）
 

@@ -33,6 +33,11 @@ export function apply(ctx, rawConfig = {}) {
   let state = createEmptyState();
   loadState();
   const activations = new Map();
+  /** pending overlay approvals: id -> { id, agentId, agentName, toolName, reason, callId, createdAt, decide } */
+  const pendingApprovals = new Map();
+  let approvalSeq = 0;
+  const approvalViaOverlay = config.approvalViaOverlay !== false;
+  const approvalWaitMs = Number.isFinite(config.approvalWaitMs) && config.approvalWaitMs > 0 ? config.approvalWaitMs : 90000;
   const memory = createMemoryReader(typeof config.mnemonDataDir === 'string' ? config.mnemonDataDir.trim() : '');
   let saveTimer = null;
   let disposed = false;
@@ -56,6 +61,12 @@ export function apply(ctx, rawConfig = {}) {
       if (!parsed || typeof parsed !== 'object') return;
       const next = createEmptyState();
       next.agents = Array.isArray(parsed.agents) ? parsed.agents.filter(isAgentLike).map((a) => ({
+        activity: [],
+        contextTokens: null,
+        contextWindow: null,
+        tokensIn: 0,
+        tokensOut: 0,
+        toolCalls: 0,
         ...a,
         status: a.status === 'blocked' || a.status === 'error' || a.status === 'done' ? a.status : 'idle',
         currentTool: null,
@@ -122,6 +133,12 @@ export function apply(ctx, rawConfig = {}) {
         lastSummary: '',
         lastError: null,
         celebrateAt: 0,
+        activity: [],
+        contextTokens: null,
+        contextWindow: null,
+        tokensIn: 0,
+        tokensOut: 0,
+        toolCalls: 0,
         createdAt: now(),
         updatedAt: now(),
       };
@@ -134,6 +151,12 @@ export function apply(ctx, rawConfig = {}) {
       if (fields.teamId) agent.teamId = fields.teamId;
       if (fields.provider) agent.provider = fields.provider;
       if (fields.model) agent.model = fields.model;
+      if (!Array.isArray(agent.activity)) agent.activity = [];
+      if (agent.contextTokens === undefined) agent.contextTokens = null;
+      if (agent.contextWindow === undefined) agent.contextWindow = null;
+      if (typeof agent.tokensIn !== 'number') agent.tokensIn = 0;
+      if (typeof agent.tokensOut !== 'number') agent.tokensOut = 0;
+      if (typeof agent.toolCalls !== 'number') agent.toolCalls = 0;
     }
     scheduleSave();
     return agent;
@@ -193,6 +216,15 @@ export function apply(ctx, rawConfig = {}) {
     scheduleSave();
   }
 
+  function createUserMessage(text) {
+    return {
+      id: `pixel-office-${now()}-${Math.random().toString(36).slice(2, 10)}`,
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: 'user' },
+    };
+  }
+
   function statusOf(agent) {
     return agent ? agent.status : 'idle';
   }
@@ -204,7 +236,35 @@ export function apply(ctx, rawConfig = {}) {
     scheduleSave();
   }
 
+  function pushActivity(agent, kind, text) {
+    if (!agent || !text) return;
+    if (!Array.isArray(agent.activity)) agent.activity = [];
+    agent.activity.push({ time: now(), kind, text: truncate(text, 180) });
+    if (agent.activity.length > 30) agent.activity.splice(0, agent.activity.length - 30);
+  }
+
   // ------------------------------------------------------------ memory reader
+
+  function extractMnemonDirFromFile(file) {
+    try {
+      const text = fs.readFileSync(file, 'utf8');
+      const lines = text.split(/\r?\n/);
+      // Prefer the dataDir that follows the dsh-mnemon row.
+      for (let i = 0; i < lines.length; i += 1) {
+        if (/^\s*name:\s*['"]?dsh-mnemon['"]?\s*$/.test(lines[i])) {
+          for (let j = i + 1; j < Math.min(lines.length, i + 30); j += 1) {
+            if (/^\s*-\s*id:/.test(lines[j])) break;
+            const m = lines[j].match(/^\s*dataDir:\s*['"]?([^'"\r\n#]+?)['"]?\s*$/);
+            if (m && m[1]) return m[1].trim();
+          }
+        }
+      }
+      const m = text.match(/^\s*dataDir:\s*['"]?([^'"\r\n#]+?)['"]?\s*$/m);
+      return m && m[1] ? m[1].trim() : '';
+    } catch {
+      return '';
+    }
+  }
 
   function detectMnemonDir() {
     if (process.env.MNEMON_DATA_DIR) return process.env.MNEMON_DATA_DIR;
@@ -218,14 +278,26 @@ export function apply(ctx, rawConfig = {}) {
       candidates.push(path.join(profileDir, 'cordis.patch.yml'));
       candidates.push(path.join(profileDir, 'cordis.yml'));
     }
-    for (const file of candidates) {
-      try {
-        const text = fs.readFileSync(file, 'utf8');
-        const match = text.match(/^\s*dataDir:\s*["']?([^"'\r\n#]+?)["']?\s*$/m);
-        if (match && match[1]) return match[1].trim();
-      } catch {}
+    // The Host process may not carry DSH_PROFILE* env vars: scan every profile.
+    try {
+      const profilesRoot = path.join(os.homedir(), '.dsh', 'profiles');
+      for (const entry of fs.readdirSync(profilesRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const dir = path.join(profilesRoot, entry.name);
+        candidates.push(path.join(dir, 'cordis.patch.yml'));
+        candidates.push(path.join(dir, 'cordis.yml'));
+      }
+    } catch {}
+    let firstMatch = '';
+    for (const file of [...new Set(candidates)]) {
+      const dir = extractMnemonDirFromFile(file);
+      if (!dir) continue;
+      if (fs.existsSync(path.join(dir, 'runtime', 'memories.json'))) return dir;
+      if (!firstMatch) firstMatch = dir;
     }
-    return '';
+    if (firstMatch) return firstMatch;
+    const homeDefault = path.join(os.homedir(), '.mnemon');
+    return fs.existsSync(path.join(homeDefault, 'runtime', 'memories.json')) ? homeDefault : '';
   }
 
   function createMemoryReader(configuredDir) {
@@ -298,7 +370,17 @@ export function apply(ctx, rawConfig = {}) {
       })),
       tasks: state.tasks.slice(-20).reverse(),
       messages: state.messages.slice(-20).reverse(),
-      queue: state.queue.slice(-20),
+      queue: state.queue.slice(-20).map((entry) => ({ ...entry })),
+      pendingApprovals: [...pendingApprovals.values()].map((entry) => ({
+        id: entry.id,
+        agentId: entry.agentId,
+        agentName: entry.agentName,
+        toolName: entry.toolName,
+        reason: entry.reason,
+        callId: entry.callId,
+        createdAt: entry.createdAt,
+      })),
+      approvalMode: approvalViaOverlay ? 'overlay' : 'native',
     };
   }
 
@@ -319,6 +401,12 @@ export function apply(ctx, rawConfig = {}) {
       })),
       tasks: state.tasks.slice(-10).reverse(),
       queueDepth: state.queue.length,
+      pendingApprovals: [...pendingApprovals.values()].map((entry) => ({
+        id: entry.id,
+        agentId: entry.agentId,
+        toolName: entry.toolName,
+        reason: entry.reason,
+      })),
     };
   }
 
@@ -344,6 +432,7 @@ export function apply(ctx, rawConfig = {}) {
       teamId: parent?.teamId || info.parentSessionId || info.id,
       provider: info.provider || provider,
     });
+    if (!Array.isArray(agent.activity) || agent.activity.length === 0) pushActivity(agent, 'system', `加入团队 · ${agent.role}`);
     touch(agent, { status: 'working', currentTool: null, lastError: null });
   }));
 
@@ -361,6 +450,7 @@ export function apply(ctx, rawConfig = {}) {
       patch.status = 'idle';
       patch.celebrateAt = info.stopReason === 'completed' ? now() : 0;
     }
+    pushActivity(agent, info.stopReason === 'error' ? 'error' : 'system', summary || `子会话结束（${info.stopReason}）`);
     touch(agent, patch);
   }));
 
@@ -379,19 +469,23 @@ export function apply(ctx, rawConfig = {}) {
   ctx.on('agent/paused', (payload) => on(payload, () => {
     const agent = state.agents.find((item) => item.id === payload?.agent?.id);
     if (!agent) return;
+    pushActivity(agent, 'system', '等待审批 / 输入');
     touch(agent, { status: 'blocked' });
   }));
 
   ctx.on('agent/resumed', (payload) => on(payload, () => {
     const agent = state.agents.find((item) => item.id === payload?.agent?.id);
     if (!agent) return;
+    pushActivity(agent, 'system', '恢复执行');
     if (agent.status === 'blocked') touch(agent, { status: 'working' });
   }));
 
   ctx.on('agent/error', (payload) => on(payload, () => {
     const agent = state.agents.find((item) => item.id === payload?.agent?.id);
     if (!agent) return;
-    touch(agent, { status: 'error', lastError: truncate(errorText(payload.error), 160), currentTool: null });
+    const message = truncate(errorText(payload.error), 160);
+    pushActivity(agent, 'error', message);
+    touch(agent, { status: 'error', lastError: message, currentTool: null });
   }));
 
   ctx.on('session/event', (session, event) => on({ session, event }, () => {
@@ -401,21 +495,64 @@ export function apply(ctx, rawConfig = {}) {
     switch (event.type) {
       case 'tool/call':
         if (data && typeof data.name === 'string') {
-          touch(agent, { status: agent.status === 'blocked' ? 'blocked' : 'working', currentTool: data.name });
+          pushActivity(agent, 'tool', `using ${data.name}`);
+          touch(agent, {
+            status: agent.status === 'blocked' ? 'blocked' : 'working',
+            currentTool: data.name,
+            toolCalls: (agent.toolCalls || 0) + 1,
+          });
         }
         break;
       case 'tool/result':
         touch(agent, { currentTool: null });
         break;
+      case 'user/message': {
+        const text = truncate(textOf(data?.content));
+        if (text) {
+          pushActivity(agent, 'user', text);
+          const queued = state.queue.find((entry) => entry.to === agent.id && entry.status === 'queued' && entry.content === text);
+          if (queued) {
+            queued.status = 'delivered';
+            queued.deliveredAt = now();
+          }
+        }
+        touch(agent, { status: agent.status === 'blocked' ? 'blocked' : 'working', lastError: null });
+        break;
+      }
       case 'assistant/message': {
         const text = truncate(textOf(data?.message?.content));
-        if (text) touch(agent, { lastSummary: text });
+        const source = data?.message?.source || {};
+        const patch = {};
+        if (text) {
+          patch.lastSummary = text;
+          pushActivity(agent, 'assistant', text);
+        }
+        if (typeof source.model === 'string' && source.model) patch.model = source.model;
+        if (typeof source.provider === 'string' && source.provider) patch.provider = source.provider;
+        const usage = data?.usage;
+        if (usage && typeof usage.inputTokens === 'number') {
+          patch.contextTokens = usage.inputTokens;
+          patch.tokensIn = (agent.tokensIn || 0) + usage.inputTokens;
+        }
+        if (usage && typeof usage.outputTokens === 'number') {
+          patch.tokensOut = (agent.tokensOut || 0) + usage.outputTokens;
+        }
+        if (Object.keys(patch).length) touch(agent, patch);
+        break;
+      }
+      case 'request/context': {
+        const patch = {};
+        if (data && typeof data.contextWindow === 'number') patch.contextWindow = data.contextWindow;
+        if (data && typeof data.model === 'string' && data.model) patch.model = data.model;
+        if (Object.keys(patch).length) touch(agent, patch);
         break;
       }
       case 'turn/end': {
         const reason = data?.reason?.kind;
         if (reason === 'error') {
-          touch(agent, { status: 'error', lastError: truncate(errorText(data?.reason?.error), 160), currentTool: null });
+          const message = truncate(errorText(data?.reason?.error), 160);
+          pushActivity(agent, 'error', message);
+          touch(agent, { status: 'error', lastError: message, currentTool: null });
         } else if (agent.status !== 'blocked') {
           touch(agent, { status: 'idle', currentTool: null });
         }
@@ -440,6 +577,113 @@ export function apply(ctx, rawConfig = {}) {
     } catch {
       return agent;
     }
+  }
+
+  // ------------------------------------------------------- overlay approvals
+
+  function approvalHandler(req, next) {
+    try {
+      if (!approvalViaOverlay) return next();
+      const agent = state.agents.find((item) => item.id === req?.agent?.id);
+      if (!agent || agent.kind === 'boss') return next(); // root/Boss approvals stay in DSH's native approval UI
+      const toolName = typeof req.toolName === 'string' ? req.toolName : 'tool';
+      const reason = typeof req.reason === 'string' ? req.reason : '';
+      const id = `ap${now().toString(36)}-${++approvalSeq}`;
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        let timer = null;
+        const cleanup = () => {
+          if (timer !== null) clearTimeout(timer);
+          pendingApprovals.delete(id);
+          if (req.signal) req.signal.removeEventListener('abort', onAbort);
+          scheduleSave();
+        };
+        const settle = (outcome) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          pushActivity(agent, 'system', `审批结果：${toolName} → ${outcome}`);
+          touch(agent, {});
+          resolve(outcome);
+        };
+        const onAbort = () => settle('cancelled');
+        const toNative = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          pushActivity(agent, 'system', `审批转交 DSH 原生界面：${toolName}`);
+          touch(agent, {});
+          Promise.resolve().then(() => next()).then(resolve, reject);
+        };
+        pendingApprovals.set(id, {
+          id,
+          agentId: agent.id,
+          agentName: agent.name,
+          toolName,
+          reason,
+          callId: req.callId,
+          createdAt: now(),
+          decide: (decision) => {
+            if (decision !== 'allowed-once' && decision !== 'rejected') return false;
+            settle(decision);
+            return true;
+          },
+          toNative,
+        });
+        if (req.signal) {
+          if (req.signal.aborted) { settle('cancelled'); return; }
+          req.signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timer = setTimeout(toNative, approvalWaitMs);
+        if (typeof timer.unref === 'function') timer.unref();
+        pushActivity(agent, 'system', `等待审批：${toolName}${reason ? ' — ' + reason : ''}`);
+        touch(agent, {});
+      });
+    } catch (error) {
+      ctx.logger?.warn?.('pixel-office: approval handler failed', error);
+      return next();
+    }
+  }
+
+  // Claim subagent approval requests first (prepend); everything else falls through to DSH.
+  ctx.on('approval/request', (req, next) => approvalHandler(req, next), { prepend: true });
+
+  async function spawnMember({ subagents, parent, role, prompt, name, model, signal }) {
+    const cleanRole = String(role || '').trim();
+    const cleanPrompt = String(prompt || '').trim();
+    if (!cleanRole) throw new Error('role is required');
+    if (!cleanPrompt) throw new Error('prompt is required');
+    const root = rootOf(subagents, parent);
+    ensureBoss(root);
+    const activation = await subagents.startActivation({
+      provider,
+      label: cleanRole,
+      ...(name ? { name } : {}),
+      prompt: [{ type: 'text', text: `你是像素办公室团队的成员，角色：${cleanRole}。\n${cleanPrompt}` }],
+      parent: root,
+      ...(model ? { agentOptions: { model } } : {}),
+      signal,
+      delivery: 'parent',
+    });
+    // The activation result is delivered to the parent by the subagent runtime;
+    // keep the promise observed so a stop never surfaces as an unhandled rejection.
+    activation.result?.catch?.(() => {});
+    activations.set(activation.childId, activation);
+
+    const agent = ensureAgent({
+      id: activation.childId,
+      name: activation.name || name || cleanRole,
+      role: cleanRole,
+      kind: 'subagent',
+      parentId: root.id,
+      teamId: root.id,
+      provider,
+      model: model || null,
+    });
+    if (!Array.isArray(agent.activity) || agent.activity.length === 0) pushActivity(agent, 'system', `加入团队 · ${cleanRole}`);
+    touch(agent, { status: 'working', currentTask: truncate(cleanPrompt, 120), currentTool: null, lastError: null, celebrateAt: 0 });
+    recordMessage(root.id, agent.id, cleanPrompt, 'dispatch');
+    return { agent, root };
   }
 
   function tool(name, description, parameters, execute) {
@@ -479,48 +723,17 @@ export function apply(ctx, rawConfig = {}) {
       const subagents = requireSubagents();
       const parent = exec.agent;
       if (!parent) throw new Error('requires a calling agent (team tools run inside an agent turn)');
-      const role = String(args.role || '').trim();
-      const prompt = String(args.prompt || '').trim();
-      if (!role) throw new Error('role is required');
-      if (!prompt) throw new Error('prompt is required');
       const childName = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : undefined;
       const model = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
-      const root = rootOf(subagents, parent);
-      ensureBoss(root);
-
-      const activation = await subagents.startActivation({
-        provider,
-        label: role,
-        ...(childName ? { name: childName } : {}),
-        prompt: [{ type: 'text', text: `你是像素办公室团队的成员，角色：${role}。\n${prompt}` }],
-        parent: root,
-        ...(model ? { agentOptions: { model } } : {}),
-        signal: exec.signal,
-        delivery: 'parent',
+      const { agent } = await spawnMember({
+        subagents, parent, role: args.role, prompt: args.prompt, name: childName, model, signal: exec.signal,
       });
-      // The activation result is delivered to the parent by the subagent runtime;
-      // keep the promise observed so a stop never surfaces as an unhandled rejection.
-      activation.result?.catch?.(() => {});
-      activations.set(activation.childId, activation);
-
-      const agent = ensureAgent({
-        id: activation.childId,
-        name: activation.name || childName || role,
-        role,
-        kind: 'subagent',
-        parentId: root.id,
-        teamId: root.id,
-        provider,
-        model: model || null,
-      });
-      touch(agent, { status: 'working', currentTask: truncate(prompt, 120), currentTool: null, lastError: null, celebrateAt: 0 });
-      recordMessage(root.id, agent.id, prompt, 'dispatch');
       return JSON.stringify({
         ok: true,
         agentId: agent.id,
         name: agent.name,
         role: agent.role,
-        provider,
+        provider: agent.provider,
         status: agent.status,
       }, null, 2);
     },
@@ -679,28 +892,91 @@ export function apply(ctx, rawConfig = {}) {
       return state.agents.find((agent) => agent.id === ref) || state.agents.find((agent) => agent.name === ref);
     };
 
+    if (action === 'spawn') {
+      if (!subagents) return { status: 503, body: { ok: false, error: 'subagents-unavailable' } };
+      const role = typeof cmd.role === 'string' ? cmd.role.trim() : '';
+      if (!role) return { status: 400, body: { ok: false, error: 'role-required', message: '角色名必填' } };
+      const promptText = typeof cmd.prompt === 'string' && cmd.prompt.trim()
+        ? cmd.prompt.trim()
+        : `你已加入像素办公室团队，角色：${role}。先简要说明你负责什么，然后待命等待 Boss 派发任务。`;
+      const agentsService = ctx.get('agents');
+      let root = null;
+      for (const a of state.agents) {
+        if (a.kind !== 'boss') continue;
+        const live = agentsService?.get?.(a.id);
+        if (live) { root = live; break; }
+      }
+      if (!root) {
+        for (const a of state.agents) {
+          const live = agentsService?.get?.(a.id);
+          if (live) { root = live; break; }
+        }
+      }
+      if (!root) {
+        return { status: 409, body: { ok: false, error: 'no-live-root', message: '当前没有运行中的 Boss 会话：先在对话里调用一次 team_* 工具再添加成员' } };
+      }
+      try {
+        const name = typeof cmd.name === 'string' && cmd.name.trim() ? cmd.name.trim() : undefined;
+        const { agent } = await spawnMember({ subagents, parent: root, role, prompt: promptText, name, signal: AbortSignal.timeout(30000) });
+        return { status: 200, body: { ok: true, agentId: agent.id, name: agent.name, role: agent.role } };
+      } catch (error) {
+        return { status: 502, body: { ok: false, error: errorText(error) } };
+      }
+    }
+
     if (action === 'send' || action === 'queue') {
       const target = findFromUi(cmd.to);
       const content = typeof cmd.content === 'string' ? cmd.content.trim() : '';
       if (!target) return { status: 404, body: { ok: false, error: 'agent-not-found' } };
       if (!content) return { status: 400, body: { ok: false, error: 'content-required' } };
-      if (target.kind === 'boss') {
-        return { status: 409, body: { ok: false, error: 'boss-uses-chat-input', message: '给 Boss 的消息请直接在对话输入框发送' } };
-      }
       if (!subagents) return { status: 503, body: { ok: false, error: 'subagents-unavailable' } };
-      const rootId = target.teamId || target.parentId;
+      const rootId = target.kind === 'boss' ? target.id : (target.teamId || target.parentId);
       const root = rootId ? ctx.get('agents')?.get?.(rootId) : undefined;
       if (!root) return { status: 409, body: { ok: false, error: 'root-not-live', message: 'Boss 会话当前不在运行中，无法投递消息' } };
+      const queueEntry = action === 'queue' ? {
+        id: `q${now().toString(36)}-${state.queue.length + 1}`,
+        to: target.id,
+        toName: target.name,
+        content: truncate(content, 240),
+        status: 'queued',
+        createdAt: now(),
+      } : null;
       try {
-        await subagents.sendMessage(root, target.id, [{ type: 'text', text: content }], { signal: AbortSignal.timeout(15000) });
+        if (target.kind === 'boss') {
+          // Boss: queue a follow-up turn at DSH's inbox boundary (runs after the current turn).
+          if (typeof root.followup !== 'function') return { status: 501, body: { ok: false, error: 'followup-unavailable' } };
+          root.followup(createUserMessage(content));
+        } else {
+          await subagents.sendMessage(root, target.id, [{ type: 'text', text: content }], { signal: AbortSignal.timeout(15000) });
+        }
       } catch (error) {
         return { status: 502, body: { ok: false, error: errorText(error) } };
       }
-      if (target.status === 'idle' || target.status === 'done') {
+      if (queueEntry) {
+        state.queue.push(queueEntry);
+        if (state.queue.length > MAX_MESSAGES) state.queue = state.queue.slice(-MAX_MESSAGES);
+      }
+      if (target.kind !== 'boss' && (target.status === 'idle' || target.status === 'done')) {
         touch(target, { status: 'working', currentTool: null, lastError: null, celebrateAt: 0 });
       }
-      recordMessage(rootId, target.id, content, action === 'queue' ? 'queue' : 'user-message');
-      return { status: 200, body: { ok: true, delivered: true, to: target.id } };
+      recordMessage(rootId, target.id, content, queueEntry ? 'queue' : 'user-message');
+      scheduleSave();
+      return { status: 200, body: { ok: true, delivered: true, queued: !!queueEntry, to: target.id } };
+    }
+
+    if (action === 'approval') {
+      const entry = pendingApprovals.get(String(cmd.id || ''));
+      if (!entry) return { status: 404, body: { ok: false, error: 'approval-not-found' } };
+      if (cmd.decision === 'native') {
+        entry.toNative();
+        return { status: 200, body: { ok: true, delegated: true, id: entry.id } };
+      }
+      if (cmd.decision !== 'allowed-once' && cmd.decision !== 'rejected') {
+        return { status: 400, body: { ok: false, error: 'invalid-decision' } };
+      }
+      const ok = entry.decide(cmd.decision);
+      if (!ok) return { status: 409, body: { ok: false, error: 'approval-already-decided' } };
+      return { status: 200, body: { ok: true, decided: cmd.decision, id: entry.id } };
     }
 
     if (action === 'interrupt') {

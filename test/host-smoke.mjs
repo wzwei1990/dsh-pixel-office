@@ -22,21 +22,27 @@ fs.writeFileSync(path.join(mnemonDir, 'runtime', 'memories.json'), JSON.stringif
 const tools = new Map();
 const listeners = new Map();
 let route = null;
-const rootAgent = { id: 'root-session' };
+const rootAgent = {
+  id: 'root-session',
+  followup(message) { calls.followup.push(message); },
+};
 const liveAgents = new Map([[rootAgent.id, rootAgent]]);
 const calls = {
   startActivation: [],
   sendMessage: [],
   interrupt: [],
+  followup: [],
   disposed: [],
 };
+let spawnCount = 0;
 
 const subagents = {
   rootOf(agent) { return agent; },
   async startActivation(spec) {
     calls.startActivation.push(spec);
+    spawnCount += 1;
     return {
-      childId: 'child-session-1',
+      childId: `child-session-${spawnCount}`,
       name: spec.name || spec.label,
       messageId: 'msg-1',
       result: new Promise(() => {}),
@@ -114,6 +120,11 @@ async function callRoute({ method = 'GET', url = '/', headers = {}, body } = {})
   return { status: res.status, body: res.body };
 }
 
+async function getView() {
+  const r = await callRoute({ method: 'GET', url: '/pixel-office/state' });
+  return JSON.parse(r.body);
+}
+
 apply(ctx, { stateFile, mnemonDataDir: mnemonDir });
 
 // 1. tools registered
@@ -150,6 +161,20 @@ status = JSON.parse(await tools.get('team_get_status').execute({}, exec));
 child = status.agents.find((a) => a.id === 'child-session-1');
 assert.equal(child.status, 'blocked');
 assert.equal(child.lastSummary, '已完成第一轮调研');
+emit('session/event', { id: 'child-session-1' }, { type: 'request/context', data: { contextWindow: 100000, model: 'deepseek-chat' } });
+emit('session/event', { id: 'child-session-1' }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '第二轮回复' }] }, usage: { inputTokens: 1200, outputTokens: 300 } } });
+{
+  const viewNow = await getView();
+  const c = viewNow.agents.find((a) => a.id === 'child-session-1');
+  assert.equal(c.model, 'deepseek-chat');
+  assert.equal(c.contextWindow, 100000);
+  assert.equal(c.contextTokens, 1200);
+  assert.equal(c.tokensIn, 1200);
+  assert.equal(c.tokensOut, 300);
+  assert.ok(c.toolCalls >= 1, 'tool call counter');
+  assert.ok(Array.isArray(c.activity) && c.activity.some((e) => e.kind === 'tool' && /web_search/.test(e.text)), 'activity stream records tool calls');
+  assert.ok(c.activity.some((e) => e.kind === 'assistant' && /已完成第一轮调研/.test(e.text)), 'activity stream records assistant text');
+}
 
 emit('agent/resumed', { agent: { id: 'child-session-1' }, id: 'pause-1' });
 emit('session/event', { id: 'child-session-1' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
@@ -205,13 +230,56 @@ assert.equal(res.status, 200);
 assert.equal(JSON.parse(res.body).ok, true);
 assert.equal(calls.sendMessage.length, 3);
 
-// command: boss target rejected
+// command: queue to Boss uses Agent.followup and records a queue entry
 res = await callRoute({
   method: 'POST', url: '/pixel-office/command',
   headers: { 'content-type': 'application/json', 'x-pixel-office': '1' },
   body: JSON.stringify({ action: 'queue', to: 'root-session', content: 'hi boss' }),
 });
-assert.equal(res.status, 409);
+assert.equal(res.status, 200);
+assert.equal(JSON.parse(res.body).queued, true);
+assert.equal(calls.followup.length, 1);
+assert.equal(calls.followup[0].role, 'user');
+assert.equal(calls.followup[0].content[0].text, 'hi boss');
+view = await getView();
+let qEntry = view.queue.find((e) => e.to === 'root-session' && e.content === 'hi boss');
+assert.ok(qEntry && qEntry.status === 'queued', 'queue entry pending');
+// Boss's user/message event marks the queued entry delivered
+emit('session/event', { id: 'root-session' }, { type: 'user/message', data: { content: [{ type: 'text', text: 'hi boss' }] } });
+view = await getView();
+qEntry = view.queue.find((e) => e.to === 'root-session' && e.content === 'hi boss');
+assert.equal(qEntry.status, 'delivered');
+
+// approval/request: tracked subagent approvals are claimed by the overlay
+const approvalListener = (listeners.get('approval/request') || [])[0];
+assert.ok(approvalListener, 'approval/request listener registered');
+let nextCalled = 0;
+const approvalDecision = approvalListener(
+  { agent: { id: 'child-session-1' }, toolName: 'ops_bash', reason: '运行命令', signal: new AbortController().signal },
+  () => { nextCalled += 1; return Promise.resolve('unavailable'); },
+);
+await new Promise((r) => setTimeout(r, 10));
+view = await getView();
+assert.equal(view.pendingApprovals.length, 1);
+assert.equal(view.pendingApprovals[0].toolName, 'ops_bash');
+res = await callRoute({
+  method: 'POST', url: '/pixel-office/command',
+  headers: { 'content-type': 'application/json', 'x-pixel-office': '1' },
+  body: JSON.stringify({ action: 'approval', id: view.pendingApprovals[0].id, decision: 'rejected' }),
+});
+assert.equal(res.status, 200);
+assert.equal(await approvalDecision, 'rejected');
+assert.equal(nextCalled, 0, 'overlay decision did not delegate to native');
+view = await getView();
+assert.equal(view.pendingApprovals.length, 0);
+assert.ok(view.agents.find((a) => a.id === 'child-session-1').activity.some((e) => /审批结果：ops_bash → rejected/.test(e.text)), 'approval outcome recorded');
+// Boss (root) approvals are delegated to the native UI via next()
+const bossApproval = approvalListener(
+  { agent: { id: 'root-session' }, toolName: 'ops_bash', signal: new AbortController().signal },
+  () => { nextCalled += 1; return Promise.resolve('unavailable'); },
+);
+assert.equal(await bossApproval, 'unavailable');
+assert.equal(nextCalled, 1, 'Boss approvals delegate to native');
 
 // command: interrupt ok
 res = await callRoute({
@@ -225,6 +293,18 @@ assert.equal(calls.interrupt.length, 2);
 // command: unknown action -> 400
 res = await callRoute({ method: 'POST', url: '/pixel-office/command', headers: { 'x-pixel-office': '1' }, body: JSON.stringify({ action: 'nope' }) });
 assert.equal(res.status, 400);
+
+// command: spawn from the overlay uses the live Boss root
+res = await callRoute({
+  method: 'POST', url: '/pixel-office/command',
+  headers: { 'content-type': 'application/json', 'x-pixel-office': '1' },
+  body: JSON.stringify({ action: 'spawn', role: 'Writer', prompt: '整理调研结论', name: 'writer' }),
+});
+assert.equal(res.status, 200);
+const spawnedFromUi = JSON.parse(res.body);
+assert.equal(spawnedFromUi.ok, true);
+assert.equal(spawnedFromUi.role, 'Writer');
+assert.equal(calls.startActivation.length, 2);
 
 // 7. subagent/end marks completion + celebrate
 emit('subagent/end', { id: 'child-session-1', stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: '调研完成' }] });

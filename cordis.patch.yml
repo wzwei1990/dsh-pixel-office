@@ -8,3 +8,7 @@
         #                (MNEMON_DATA_DIR env, then the profile's cordis.patch.yml dataDir)
         stateFile: ''
         mnemonDataDir: ''
+        # Subagent approvals are claimed for the overlay; undecided requests are
+        # handed to DSH's native approval UI after approvalWaitMs.
+        approvalViaOverlay: true
+        approvalWaitMs: 90000

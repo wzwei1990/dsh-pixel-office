@@ -15,12 +15,29 @@ const view = {
   memory: { available: true, dir: 'x' },
   agents: [
     { id: 'root-1', name: 'Boss', role: '主管', kind: 'boss', status: 'working', currentTool: 'team_spawn_agent', currentTask: null, lastSummary: '', lastError: null, memory: [] },
-    { id: 'child-1', name: 'researcher', role: 'Researcher', kind: 'subagent', status: 'working', currentTool: 'web_search', currentTask: '调研 DSH 槽位', lastSummary: '已完成第一轮调研', lastError: null, memory: [{ content: 'Researcher 之前调研过像素 UI' }] },
+    {
+      id: 'child-1', name: 'researcher', role: 'Researcher', kind: 'subagent', status: 'working', currentTool: 'web_search',
+      currentTask: '调研 DSH 槽位', lastSummary: '已完成第一轮调研', lastError: null, model: 'deepseek-chat',
+      contextTokens: 12000, contextWindow: 100000,
+      tokensIn: 3200, tokensOut: 400, toolCalls: 3,
+      activity: [
+        { time: Date.now(), kind: 'user', text: '调研 DSH 槽位' },
+        { time: Date.now(), kind: 'tool', text: 'using web_search' },
+        { time: Date.now(), kind: 'assistant', text: '已完成第一轮调研' },
+      ],
+      memory: [{ content: 'Researcher 之前调研过像素 UI', updatedAt: Date.now() }],
+    },
     { id: 'child-2', name: 'analyst', role: 'Analyst', kind: 'subagent', status: 'blocked', currentTool: null, currentTask: null, lastSummary: '', lastError: null, memory: [] },
     { id: 'child-3', name: 'writer', role: 'Writer', kind: 'subagent', status: 'error', currentTool: null, currentTask: null, lastSummary: '', lastError: 'boom', memory: [] },
   ],
   tasks: [], messages: [], queue: [],
 };
+view.pendingApprovals = [{ id: 'ap1', agentId: 'child-1', agentName: 'researcher', toolName: 'ops_bash', reason: '运行命令', createdAt: Date.now() }];
+view.queue = [{ id: 'q1', to: 'root-1', toName: 'Boss', content: '排队消息示例', status: 'queued', createdAt: Date.now() }];
+view.tasks = [
+  { id: 't1', title: '调研任务', agentId: 'child-1', agentName: 'researcher', status: 'running', dependsOn: ['t0'] },
+  { id: 't0', title: '前置任务', agentName: 'Boss', status: 'running', dependsOn: [] },
+];
 
 function makeContext2d() {
   const target = {
@@ -159,15 +176,43 @@ assert.ok(flat.includes('PIXEL OFFICE'), 'title text present');
 tree = render(new Map([[0, view], [4, 'child-1']]));
 const text = JSON.stringify(strip(tree));
 assert.ok(text.includes('po-card'), 'card rendered');
-assert.ok(text.includes('web_search'), 'current tool shown');
+assert.ok(text.includes('Search'), 'current tool label shown');
 assert.ok(text.includes('已完成第一轮调研'), 'last summary shown');
-assert.ok(text.includes('Researcher 之前调研过像素 UI'), 'memory item shown');
+assert.ok(text.includes('指挥中心') || text.includes('COMMAND CENTER'), 'command center rendered');
+assert.ok(text.includes('活动') && text.includes('终端') && text.includes('任务') && text.includes('记忆'), 'tabs rendered');
 assert.ok(text.includes('打开会话'), 'open session button');
 assert.ok(text.includes('发送'), 'send button');
+assert.ok(text.includes('待审批') && text.includes('允许一次') && text.includes('拒绝'), 'approval box rendered');
+assert.ok(text.includes('工具 3'), 'stats strip rendered');
 
-// Render 3: collapsed
+// Render 3: memory tab (tab is the 6th useState hook, index 5)
+tree = render(new Map([[0, view], [4, 'child-1'], [5, 'memory']]));
+assert.ok(JSON.stringify(strip(tree)).includes('Researcher 之前调研过像素 UI'), 'memory item shown on memory tab');
+
+// Render 4: terminal tab
+tree = render(new Map([[0, view], [4, 'child-1'], [5, 'terminal']]));
+const termText = JSON.stringify(strip(tree));
+assert.ok(termText.includes('using web_search'), 'terminal shows tool activity');
+assert.ok(termText.includes('已完成第一轮调研'), 'terminal shows assistant summary');
+
+// Render 4b: tasks tab shows dependency and queue entries
+tree = render(new Map([[0, view], [4, 'child-1'], [5, 'tasks']]));
+const tasksText = JSON.stringify(strip(tree));
+assert.ok(tasksText.includes('前置任务'), 'tasks listed');
+assert.ok(tasksText.includes('依赖'), 'dependency shown');
+assert.ok(tasksText.includes('排队消息示例') && tasksText.includes('排队中'), 'queue entries shown');
+
+// Render 5: collapsed
 tree = render(new Map([[0, view], [3, true]]));
-assert.ok(!JSON.stringify(strip(tree)).includes('po-body'), 'collapsed hides body');
+assert.ok(!JSON.stringify(strip(tree)).includes('po-main'), 'collapsed hides body');
+
+// Render 6: empty office renders the hint and no agent cards
+const emptyView = { version: 1, now: Date.now(), memory: { available: false, dir: null }, agents: [], tasks: [], messages: [], queue: [] };
+tree = render(new Map([[0, emptyView], [3, false]]));
+sandbox.__runRaf();
+const emptyText = JSON.stringify(strip(tree));
+assert.ok(emptyText.includes('还没有 Boss'), 'empty hint rendered');
+assert.ok(emptyText.includes('po-add-card'), 'add-agent card rendered');
 
 // opened session delegation
 fakeCtx.uiWorkspace.openSession('child-1');
