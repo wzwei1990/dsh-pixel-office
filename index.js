@@ -689,7 +689,7 @@ export function apply(ctx, rawConfig = {}) {
       }
       if (!subagents) return { status: 503, body: { ok: false, error: 'subagents-unavailable' } };
       const rootId = target.teamId || target.parentId;
-      const root = rootId ? ctx.agents?.get?.(rootId) : undefined;
+      const root = rootId ? ctx.get('agents')?.get?.(rootId) : undefined;
       if (!root) return { status: 409, body: { ok: false, error: 'root-not-live', message: 'Boss 会话当前不在运行中，无法投递消息' } };
       try {
         await subagents.sendMessage(root, target.id, [{ type: 'text', text: content }], { signal: AbortSignal.timeout(15000) });
@@ -709,7 +709,7 @@ export function apply(ctx, rawConfig = {}) {
       if (target.kind === 'boss') return { status: 409, body: { ok: false, error: 'boss-not-interruptable' } };
       if (!subagents) return { status: 503, body: { ok: false, error: 'subagents-unavailable' } };
       const rootId = target.teamId || target.parentId;
-      const root = rootId ? ctx.agents?.get?.(rootId) : undefined;
+      const root = rootId ? ctx.get('agents')?.get?.(rootId) : undefined;
       if (!root) return { status: 409, body: { ok: false, error: 'root-not-live' } };
       try {
         subagents.interrupt(target.id, { kind: 'ancestor', agent: root });

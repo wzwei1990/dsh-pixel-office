@@ -8,7 +8,15 @@ DeepSeek Harness（DSH）原生双半插件：一个 **像素办公室** 可视�
 
 ## 安装
 
-在 DSH 的「插件 / Plugins」页添加本地插件，指向本目录；或在已授权时用 `plugin_manager` 的 `install_bundle` 指向该绝对路径。无第三方依赖、无构建步骤。
+从 GitHub 源安装（推荐）：
+
+```sh
+dsh plugin --profile web add github:wzwei1990/dsh-pixel-office
+```
+
+或在 DSH 的「插件 / Plugins」页用插件源 `github:wzwei1990/dsh-pixel-office` 添加，安装后重启/刷新 DSH。无第三方依赖、无构建步骤。
+
+安装后：`team_spawn_agent` 等工具会出现在 Agent 的工具列表里；网页端 `shell.overlay` 左上角附近（order 40）出现「像素办公室」浮层（可在标题栏拖拽、折叠、右下角缩放，位置会记住）。
 
 ## 工具
 

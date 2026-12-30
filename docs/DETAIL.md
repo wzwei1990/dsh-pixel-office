@@ -38,7 +38,13 @@
 
 ## 安装
 
-在 DSH 的「插件 / Plugins」页选择「添加本地插件」，指向本目录（`dsh-pixel-office`）。或在已授权的情况下用 `plugin_manager` 的 `install_bundle` 指向该绝对路径。安装后无需构建步骤（Host/Client 都是手写 ESM/浏览器模块，无第三方依赖）。
+从 GitHub 源安装：
+
+```sh
+dsh plugin --profile web add github:wzwei1990/dsh-pixel-office
+```
+
+或在 DSH 的「插件 / Plugins」页用插件源 `github:wzwei1990/dsh-pixel-office` 添加，安装后重启/刷新 DSH。无需构建步骤（Host/Client 都是手写 ESM/浏览器模块，无第三方依赖）。
 
 ## 当前进度
 

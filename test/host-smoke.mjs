@@ -72,8 +72,11 @@ const ctx = {
   webServer: {
     register(r) { route = r; return () => { route = null; }; },
   },
-  get(name) { if (name === 'subagents') return subagents; return undefined; },
-  agents: { get(id) { return liveAgents.get(id); } },
+  get(name) {
+    if (name === 'subagents') return subagents;
+    if (name === 'agents') return { get(id) { return liveAgents.get(id); } };
+    return undefined;
+  },
 };
 
 function emit(event, ...args) {
